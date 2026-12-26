@@ -250,7 +250,7 @@ public final class NativeZlib {
     private static final class NativeInflaterInputStream extends InputStream {
         private final InputStream source;
         private final int limit;
-        private ByteArrayInputStream decoded;
+        private InputStream decoded;
         private boolean closed;
 
         private NativeInflaterInputStream(InputStream source, int limit) {
@@ -280,7 +280,9 @@ public final class NativeZlib {
                     total += n;
                 }
             }
-            this.decoded = new ByteArrayInputStream(NativeZlib.inflate(scratch, 0, total, this.limit));
+            // NBT/de-chunk parsing reads byte-by-byte; ByteArrayInputStream's synchronized
+            // methods show up hot in chunk-load profiles, so use a small unsynchronized view.
+            this.decoded = new FastByteArrayInputStream(NativeZlib.inflate(scratch, 0, total, this.limit));
         }
 
         @Override
@@ -311,6 +313,60 @@ public final class NativeZlib {
             this.closed = true;
             this.source.close();
             this.decoded = null;
+        }
+    }
+
+    /** Unsynchronized byte-array input stream for decoded chunk NBT payloads. */
+    private static final class FastByteArrayInputStream extends InputStream {
+        private final byte[] buf;
+        private int pos;
+        private final int count;
+
+        private FastByteArrayInputStream(byte[] buf) {
+            this.buf = buf;
+            this.count = buf.length;
+        }
+
+        @Override
+        public int read() {
+            return this.pos < this.count ? this.buf[this.pos++] & 0xFF : -1;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) {
+            if (b == null) {
+                throw new NullPointerException();
+            }
+            if (off < 0 || len < 0 || len > b.length - off) {
+                throw new IndexOutOfBoundsException();
+            }
+            if (len == 0) {
+                return 0;
+            }
+            int avail = this.count - this.pos;
+            if (avail <= 0) {
+                return -1;
+            }
+            int n = Math.min(len, avail);
+            System.arraycopy(this.buf, this.pos, b, off, n);
+            this.pos += n;
+            return n;
+        }
+
+        @Override
+        public long skip(long n) {
+            if (n <= 0) {
+                return 0;
+            }
+            int avail = this.count - this.pos;
+            int skipped = (int) Math.min(n, avail);
+            this.pos += skipped;
+            return skipped;
+        }
+
+        @Override
+        public int available() {
+            return this.count - this.pos;
         }
     }
 }
