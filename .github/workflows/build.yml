@@ -1,4 +1,4 @@
-name: Build & Release ZenCanvas
+name: Build & Release ZenCanvas-Calx
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-zencanvas-${{ github.ref }}
+  group: build-zencanvas-calx-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -36,21 +36,21 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.gradle/caches/build-cache-1
-          key: zencanvas-buildcache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: zencanvas-buildcache-${{ runner.os }}-
+          key: zencanvas-calx-buildcache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: zencanvas-calx-buildcache-${{ runner.os }}-
 
       - name: Cache gradle downloaded modules & plugins
         uses: actions/cache@v4
         with:
           path: ~/.gradle/caches/modules-2
-          key: zencanvas-modules-${{ runner.os }}-${{ hashFiles('build.gradle.kts', 'settings.gradle.kts', 'gradle.properties') }}
-          restore-keys: zencanvas-modules-${{ runner.os }}-
+          key: zencanvas-calx-modules-${{ runner.os }}-${{ hashFiles('build.gradle.kts', 'settings.gradle.kts', 'gradle.properties') }}
+          restore-keys: zencanvas-calx-modules-${{ runner.os }}-
 
       - name: Cache project weaver/mache caches
         uses: actions/cache@v4
         with:
           path: .gradle/caches
-          key: zencanvas-weaver-${{ runner.os }}-26.1.2-${{ hashFiles('build.gradle.kts', 'gradle.properties') }}
+          key: zencanvas-calx-weaver-${{ runner.os }}-26.1.2-${{ hashFiles('build.gradle.kts', 'gradle.properties') }}
 
       - name: Configure git identity
         run: |
@@ -58,11 +58,18 @@ jobs:
           git config --global user.email "ci@zencanvas.dev"
 
       - name: Compute build number
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
-          BASE_COMMIT="abd7a65bc838bdb26e8b1146c3a48f0e0104416d"
-          COUNT=$(git rev-list --count "${BASE_COMMIT}..HEAD")
-          [ "$COUNT" -eq 0 ] && COUNT=1
-          echo "BUILD_NUMBER=$COUNT" >> "$GITHUB_ENV"
+          # ZenCanvas-Calx numbers builds continuously from the latest published release + 1.
+          LATEST=$(gh release list -R "$REPO" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName \
+            --jq '[.[].tagName | select(test("^(26\\.1\\.2-build\\.|build-)[0-9]+$")) | capture("(?<n>[0-9]+)$").n | tonumber] | max // 0' \
+            2>/dev/null || echo 0)
+          case "$LATEST" in ''|*[!0-9]*) LATEST=0 ;; esac
+          BUILD_NUMBER=$((LATEST + 1))
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "Latest release build: $LATEST; next build number: $BUILD_NUMBER"
 
       - name: Apply patches
         run: |
@@ -75,6 +82,18 @@ jobs:
 
       - name: Build paperclip jar
         run: ./gradlew createPaperclipJar --console=plain
+
+      - name: Verify native zlib stream
+        run: |
+          rm -rf /tmp/cs-smoke && mkdir -p /tmp/cs-smoke
+          javac --release 25 -d /tmp/cs-smoke \
+            -cp canvas-server/build/classes/java/main \
+            native/smoke/NativeZlibSmoke.java
+          NATIVE_LIB=$(find canvas-server/build/native -type f \( -name 'libcanvas_stream.*' -o -name 'canvas_stream.dll' \) | head -1)
+          test -n "$NATIVE_LIB"
+          echo "Testing native library: $NATIVE_LIB"
+          java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
+            -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" NativeZlibSmoke
 
       - name: Publish numbered release
         if: github.ref == 'refs/heads/master'

@@ -19,11 +19,11 @@ fi
 
 JAR_NAME=$(basename "$JAR")
 TAG="26.1.2-build.${BUILD_NUMBER}"
-TITLE="ZenCanvas 26.1.2 — Build ${BUILD_NUMBER}"
+TITLE="ZenCanvas-Calx 26.1.2 — Build ${BUILD_NUMBER}"
 SHA=$(git rev-parse --short HEAD)
 BRANCH=$(git branch --show-current)
 
-PREV_TAG=$(gh release list --exclude-drafts --exclude-pre-releases --limit 20 --json tagName \
+PREV_TAG=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName \
   --jq '[.[] | select((.tagName | startswith("26.1.2-build.")) or (.tagName | startswith("build-"))) | select(.tagName != "'"$TAG"'")][0].tagName // empty' \
   2>/dev/null || true)
 
