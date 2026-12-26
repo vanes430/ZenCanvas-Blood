@@ -20,7 +20,7 @@ evaluator.
 
 Same recipe for both sides: Amazon Corretto 25.0.5.1, 16-core EPYC 9354, 31 GB RAM, AFFINITY
 scheduler, `-Xms4G -Xmx4G -XX:+AlwaysPreTouch -XX:+UseParallelGC`,
-`--add-modules=jdk.incubator.vector`, `-DCanvas.AggressiveChunkSystem=true`, RCON polling 0.2 s.
+`--add-modules=jdk.incubator.vector`, aggressive chunk system always enabled, RCON polling 0.2 s.
 
 | Metric | Original 26.1.2 | ZenCanvas-Blood B_LINEAR | Result |
 |---|---:|---:|---|
@@ -45,7 +45,6 @@ Requires **Blood 0.0.23+** (`https://github.com/anomalyco/blood`, default `~/.bl
 ```bash
 /opt/corretto-25/bin/java \
   --add-modules=jdk.incubator.vector \
-  -DCanvas.AggressiveChunkSystem=true \
   -Xms4G -Xmx4G -XX:+AlwaysPreTouch -XX:+UseParallelGC \
   -jar server.jar --nogui
 ```
