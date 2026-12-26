@@ -41,9 +41,14 @@ mkdir -p "$DEST"
 TMP="$DEST/.$LIB.tmp.$$"
 trap 'rm -f "$TMP"' EXIT
 
+REGION_SRC=()
+if [ "$os" != "windows" ]; then
+  REGION_SRC=("$ROOT/src/canvas_stream_region.c")
+fi
 "$CC" "${FLAGS[@]}" \
   -o "$TMP" \
   "$ROOT/vendor/calx_zlib.c" \
-  "$ROOT/src/canvas_stream_zlib.c"
+  "$ROOT/src/canvas_stream_zlib.c" \
+  "${REGION_SRC[@]}"
 mv -f "$TMP" "$DEST/$LIB"
 echo "Built $DEST/$LIB"

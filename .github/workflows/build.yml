@@ -94,11 +94,9 @@ jobs:
           echo "Testing native library: $NATIVE_LIB"
           java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
             -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" NativeZlibSmoke
-          javac --release 25 -d /tmp/cs-smoke -cp canvas-server/build/classes/java/main native/worldgen/smoke/WorldgenAbiSmoke.java
-          WG_LIB=$(find canvas-server/build/native-worldgen -type f \( -name 'libcanvas_wg_noise.*' -o -name 'canvas_wg_noise.dll' \) | head -1)
-          test -n "$WG_LIB"
-          java --enable-native-access=ALL-UNNAMED -Dcanvas.worldgen.native=on -Dcanvas.worldgen.library="$WG_LIB" \
-            -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" WorldgenAbiSmoke
+          javac --release 25 -d /tmp/cs-smoke -cp canvas-server/build/classes/java/main native/smoke/RegionStreamSmoke.java
+          java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
+            -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" RegionStreamSmoke
 
       - name: Publish numbered release
         if: github.ref == 'refs/heads/master'

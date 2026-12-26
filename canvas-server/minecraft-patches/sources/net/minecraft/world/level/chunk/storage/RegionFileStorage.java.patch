@@ -1,0 +1,19 @@
+--- a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+@@ -115,10 +_,15 @@
+ 
+         final Path regionPath = this.folder.resolve(getRegionFileName(chunkX, chunkZ));
+ 
+-        if (!java.nio.file.Files.exists(regionPath)) {
++        // Canvas start - native region streaming: never stat .mca from Java when native is enabled
++        final boolean regionExists = io.canvasmc.canvas.stream.RegionStreamNative.isEnabled()
++            ? io.canvasmc.canvas.stream.RegionStreamNative.fileExists(regionPath)
++            : java.nio.file.Files.exists(regionPath);
++        if (!regionExists) {
+             this.markNonExisting(key);
+             return null;
+         }
++        // Canvas end - native region streaming
+ 
+         this.createRegionFile(key);
+ 

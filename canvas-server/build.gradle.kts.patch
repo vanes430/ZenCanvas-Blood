@@ -106,23 +106,10 @@
      testImplementation("org.mockito:mockito-core:5.22.0")
      mockitoAgent("org.mockito:mockito-core:5.22.0") { isTransitive = false } // Configure mockito agent that is needed in newer java versions
      testImplementation("org.ow2.asm:asm-tree:9.9.1")
-@@ -184,30 +_,64 @@
+@@ -184,30 +_,50 @@
      implementation("me.lucko:spark-paper:1.10.152")
  }
  
-+val nativeWorldgenDir = layout.buildDirectory.dir("native-worldgen")
-+val buildNativeWorldgen by tasks.registering(Exec::class) {
-+    group = "build"
-+    description = "Builds the Calx native worldgen kernels for the current platform"
-+    val outputDir = nativeWorldgenDir.get().asFile
-+    outputs.dir(outputDir)
-+    inputs.dir(rootProject.file("native/worldgen/calx"))
-+    inputs.dir(rootProject.file("native/worldgen/src"))
-+    inputs.dir(rootProject.file("native/worldgen/include"))
-+    inputs.dir(rootProject.file("native/worldgen/prebuilt"))
-+    inputs.file(rootProject.file("native/worldgen/build.sh"))
-+    commandLine("bash", rootProject.file("native/worldgen/build.sh").absolutePath, outputDir.absolutePath)
-+}
 +val nativeStreamDir = layout.buildDirectory.dir("native")
 +val buildNativeStream by tasks.registering(Exec::class) {
 +    group = "build"
@@ -136,9 +123,8 @@
 +    commandLine("bash", rootProject.file("native/build.sh").absolutePath, outputDir.absolutePath)
 +}
 +tasks.processResources {
-+    dependsOn(buildNativeStream, buildNativeWorldgen)
++    dependsOn(buildNativeStream)
 +    from(nativeStreamDir) { into("native") }
-+    from(nativeWorldgenDir) { into("native/worldgen") }
 +}
 +
  tasks.jar {
