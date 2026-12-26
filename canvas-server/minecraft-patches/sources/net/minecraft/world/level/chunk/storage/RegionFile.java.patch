@@ -31,21 +31,110 @@
  
          return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData(
              data, ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
-@@ -437,6 +_,14 @@
+@@ -437,96 +_,15 @@
          this.offsets.limit(1024);
          this.header.position(4096);
          this.timestamps = this.header.asIntBuffer();
-+        // Canvas Blood - B_LINEAR is hardcoded: Java delegates every region operation to Blood
-+        if (io.canvasmc.canvas.stream.RegionStreamNative.isEnabled()) {
-+            this.usedSectors.force(0, 2);
-+            this.file = null;
-+            this.canvas$nativeHandle = io.canvasmc.canvas.stream.RegionStreamNative.open(path, externalFileDir, sync, version.getId());
-+            return;
-+        }
-+        // Canvas end - native region streaming
-         if (sync) {
-             this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.DSYNC);
-         } else {
+-        if (sync) {
+-            this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.DSYNC);
+-        } else {
+-            this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
++        // Canvas Blood - B_LINEAR is hardcoded: Java delegates every region operation to Blood.
++        // Never fall through to the vanilla Anvil reader on a .b_linear path.
++        if (!io.canvasmc.canvas.stream.RegionStreamNative.isEnabled()) {
++            throw new IOException("Blood B_LINEAR native region backend is unavailable: "
++                + io.canvasmc.canvas.stream.RegionStreamNative.status());
+         }
+-
+         this.usedSectors.force(0, 2);
+-        this.header.position(0);
+-        int readHeaderBytes = this.file.read(this.header, 0L);
+-        if (readHeaderBytes != -1) {
+-            if (readHeaderBytes != 8192) {
+-                LOGGER.warn("Region file {} has truncated header: {}", path, readHeaderBytes);
+-            }
+-
+-            long size = Files.size(path);
+-
+-            boolean needsHeaderRecalc = false; // Paper - recalculate header on header corruption
+-            boolean hasBackedUp = false; // Paper - recalculate header on header corruption
+-            for (int i = 0; i < 1024; i++) { final int headerLocation = i; // Paper - diff on change, we expect this to be the header location
+-                int offset = this.offsets.get(i);
+-                if (offset != 0) {
+-                    int sectorNumber = getSectorNumber(offset); // Paper - diff on change, we expect this to be offset in file in sectors
+-                    int numSectors = getNumSectors(offset); // Paper - diff on change, we expect this to be sector length of region - watch out for reassignments
+-                    // Spigot start
+-                    if (numSectors == 255) {
+-                        // We're maxed out, so we need to read the proper length from the section
+-                        ByteBuffer realLen = ByteBuffer.allocate(4);
+-                        this.file.read(realLen, sectorNumber * 4096);
+-                        numSectors = (realLen.getInt(0) + 4) / 4096 + 1;
+-                    }
+-                    // Spigot end
+-                    if (sectorNumber < 2) {
+-                        LOGGER.warn("Region file {} has invalid sector at index: {}; sector {} overlaps with header", path, i, sectorNumber);
+-                        //this.offsets.put(i, 0); // Paper - we catch this, but need it in the header for the summary change
+-                    } else if (numSectors == 0) {
+-                        LOGGER.warn("Region file {} has an invalid sector at index: {}; size has to be > 0", path, i);
+-                        //this.offsets.put(i, 0); // Paper - we catch this, but need it in the header for the summary change
+-                    } else if (sectorNumber * 4096L > size) {
+-                        LOGGER.warn("Region file {} has an invalid sector at index: {}; sector {} is out of bounds", path, i, sectorNumber);
+-                        //this.offsets.put(i, 0); // Paper - we catch this, but need it in the header for the summary change
+-                    } else {
+-                        //this.usedSectors.force(sectorNumber, numSectors); // Paper - move this down so we can check if it fails to allocate
+-                    }
+-                    // Paper start - recalculate header on header corruption
+-                    if (sectorNumber < 2 || numSectors <= 0 || ((long)sectorNumber * 4096L) > size) {
+-                        if (this.canRecalcHeader) {
+-                            LOGGER.error("Detected invalid header for regionfile {}! Recalculating header...", this.path.toAbsolutePath());
+-                            needsHeaderRecalc = true;
+-                            break;
+-                        } else {
+-                            // location = chunkX | (chunkZ << 5);
+-                            LOGGER.error("Detected invalid header for regionfile {}! Cannot recalculate, removing local chunk ({},{}) from header",
+-                                this.path.toAbsolutePath(), headerLocation & 31, headerLocation >>> 5);
+-                            if (!hasBackedUp) {
+-                                hasBackedUp = true;
+-                                this.backupRegionFile();
+-                            }
+-                            this.timestamps.put(headerLocation, 0); // be consistent, delete the timestamp too
+-                            this.offsets.put(headerLocation, 0); // delete the entry from header
+-                            continue;
+-                        }
+-                    }
+-                    boolean failedToAllocate = !this.usedSectors.tryAllocate(sectorNumber, numSectors);
+-                    if (failedToAllocate) {
+-                        LOGGER.error("Overlapping allocation by local chunk ({},{}) in regionfile {}", headerLocation & 31, headerLocation >>> 5, this.path.toAbsolutePath());
+-                    }
+-                    if (failedToAllocate & !this.canRecalcHeader) {
+-                        // location = chunkX | (chunkZ << 5);
+-                        LOGGER.error("Detected invalid header for regionfile {}! Cannot recalculate, removing local chunk ({},{}) from header",
+-                            this.path.toAbsolutePath(), headerLocation & 31, headerLocation >>> 5);
+-                        if (!hasBackedUp) {
+-                            hasBackedUp = true;
+-                            this.backupRegionFile();
+-                        }
+-                        this.timestamps.put(headerLocation, 0); // be consistent, delete the timestamp too
+-                        this.offsets.put(headerLocation, 0); // delete the entry from header
+-                        continue;
+-                    }
+-                    needsHeaderRecalc |= failedToAllocate;
+-                    // Paper end - recalculate header on header corruption
+-                }
+-            }
+-            // Paper start - recalculate header on header corruption
+-            // we move the recalc here so comparison to old header is correct when logging to console
+-            if (needsHeaderRecalc) { // true if header gave us overlapping allocations or had other issues
+-                LOGGER.error("Recalculating regionfile {}, header gave erroneous offsets & locations", this.path.toAbsolutePath());
+-                this.recalculateHeader();
+-            }
+-            // Paper end
+-        }
++        this.file = null;
++        this.canvas$nativeHandle = io.canvasmc.canvas.stream.RegionStreamNative.open(path, externalFileDir, sync, version.getId());
+     }
+ 
+     public Path getPath() {
 @@ -563,6 +_,19 @@
      }
  
