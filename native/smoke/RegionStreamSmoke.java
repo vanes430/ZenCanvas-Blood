@@ -11,7 +11,7 @@ public final class RegionStreamSmoke {
             throw new AssertionError("native region streaming not available: " + RegionStreamNative.status());
         }
         Path dir = Files.createTempDirectory("canvas-region-smoke");
-        Path path = dir.resolve("r.0.0.mca");
+        Path path = dir.resolve("r.0.0.b_linear");
         byte[] payload = new byte[50_000];
         new Random(7).nextBytes(payload);
         byte[] record = new byte[5 + payload.length];
@@ -30,7 +30,7 @@ public final class RegionStreamSmoke {
             if (!Arrays.equals(got.payload(), payload)) throw new AssertionError("payload mismatch");
             RegionStreamNative.flush(handle);
 
-            // external .mcc path (>= 256 sectors)
+            // large payload stored inline in the B_LINEAR bucket (no .mcc sidecar)
             byte[] big = new byte[1_100_000];
             new Random(9).nextBytes(big);
             byte[] bigRecord = new byte[5 + big.length];
@@ -39,13 +39,11 @@ public final class RegionStreamSmoke {
             bigRecord[4] = 4;
             System.arraycopy(big, 0, bigRecord, 5, big.length);
             RegionStreamNative.write(handle, 5, 6, bigRecord);
-            if (!Files.isRegularFile(dir.resolve("c.5.6.mcc"))) throw new AssertionError("missing .mcc");
             RegionStreamNative.ChunkData bigGot = RegionStreamNative.read(handle, 5, 6);
-            if (bigGot == null || !bigGot.external() || bigGot.versionId() != 4 || !Arrays.equals(bigGot.payload(), big)) {
-                throw new AssertionError("external read mismatch");
+            if (bigGot == null || bigGot.external() || bigGot.versionId() != 4 || !Arrays.equals(bigGot.payload(), big)) {
+                throw new AssertionError("large linear read mismatch");
             }
             RegionStreamNative.clear(handle, 5, 6);
-            if (Files.exists(dir.resolve("c.5.6.mcc"))) throw new AssertionError(".mcc not deleted on clear");
             RegionStreamNative.clear(handle, 3, -4);
             if (RegionStreamNative.hasChunk(handle, 3, -4)) throw new AssertionError("still present after clear");
         } finally {
@@ -57,6 +55,6 @@ public final class RegionStreamSmoke {
             throw new AssertionError("data present after reopen");
         }
         RegionStreamNative.close(handle2);
-        System.out.println("RegionStreamSmoke OK (mca=" + Files.size(path) + " bytes)");
+        System.out.println("RegionStreamSmoke OK (b_linear=" + Files.size(path) + " bytes)");
     }
 }
