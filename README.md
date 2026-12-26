@@ -52,7 +52,7 @@ Native build only: `bash native/build.sh /tmp/canvas-native`. See `native/README
 layer and `native/smoke/` for the smoke tests (`RegionStreamSmoke`, `NoiseParitySmoke`).
 
 **Storage note:** ZenCanvas-Blood hardcodes **B_LINEAR**; old `.mca` worlds are not converted or
-read in this mode (back them up first). A clean shutdown flushes and compacts; an unclean crash replays the journaled `.swp` on next open. Native noise toggle (`-Dcanvas.stream.noise`) remains for debug; B_LINEAR is the only
+read in this mode (back them up first). A clean shutdown flushes and compacts; an unclean crash replays the journaled `.swp` on next open. Native noise and B_LINEAR are both always enabled; B_LINEAR is the only
 native region format and has no flag.
 
 **License:** follows upstream **GNU GPL-3.0**; Blood is MIT. Provenance details are in

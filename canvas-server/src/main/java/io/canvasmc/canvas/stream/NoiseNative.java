@@ -33,7 +33,6 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class NoiseNative {
     public static final int ABI_VERSION = 1;
-    public static final String PROPERTY = "canvas.stream.noise";
     public static final String LIBRARY_PROPERTY = "canvas.stream.library";
     public static final String VERIFY_PROPERTY = "canvas.stream.noise.verify";
     public static final boolean VERIFY = Boolean.parseBoolean(System.getProperty(VERIFY_PROPERTY, "false").trim());
@@ -66,63 +65,56 @@ public final class NoiseNative {
         MethodHandle scratchBytes = null;
         MethodHandle sliceEval = null;
         try {
-            String mode = System.getProperty(PROPERTY, "auto").trim().toLowerCase(Locale.ROOT);
-            if ("off".equals(mode) || "false".equals(mode) || "0".equals(mode)) {
-                status = "disabled by -D" + PROPERTY + "=off";
-            } else if (!"auto".equals(mode) && !"on".equals(mode) && !"true".equals(mode) && !"1".equals(mode)) {
-                status = "unknown -D" + PROPERTY + " value '" + mode + "'";
+            Path path = resolveLibrary();
+            if (path == null) {
+                status = "no bundled library for " + platform();
             } else {
-                Path path = resolveLibrary();
-                if (path == null) {
-                    status = "no bundled library for " + platform();
+                SymbolLookup lookup = SymbolLookup.libraryLookup(path, LIBRARY_ARENA);
+                Optional<MemorySegment> abiSymbol = lookup.find("cs_noise_abi_version");
+                if (abiSymbol.isEmpty()) {
+                    status = "library has no noise ABI";
                 } else {
-                    SymbolLookup lookup = SymbolLookup.libraryLookup(path, LIBRARY_ARENA);
-                    Optional<MemorySegment> abiSymbol = lookup.find("cs_noise_abi_version");
-                    if (abiSymbol.isEmpty()) {
-                        status = "library has no noise ABI";
+                    MethodHandle abi = LINKER.downcallHandle(abiSymbol.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT));
+                    int version = (int) abi.invokeExact();
+                    if (version != ABI_VERSION) {
+                        status = "ABI mismatch: library=" + version + ", expected=" + ABI_VERSION;
                     } else {
-                        MethodHandle abi = LINKER.downcallHandle(abiSymbol.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT));
-                        int version = (int) abi.invokeExact();
-                        if (version != ABI_VERSION) {
-                            status = "ABI mismatch: library=" + version + ", expected=" + ABI_VERSION;
-                        } else {
-                            bankCreate = LINKER.downcallHandle(
-                                find(lookup, "cs_noise_bank_create"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
-                            );
-                            bankDestroy = LINKER.downcallHandle(
-                                find(lookup, "cs_noise_bank_destroy"),
-                                FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG)
-                            );
-                            programCreate = LINKER.downcallHandle(
-                                find(lookup, "cs_wg_program_create"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
-                            );
-                            programDestroy = LINKER.downcallHandle(
-                                find(lookup, "cs_wg_program_destroy"),
-                                FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG)
-                            );
-                            scratchBytes = LINKER.downcallHandle(
-                                find(lookup, "cs_wg_program_scratch_bytes"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
-                            );
-                            // Non-critical: blended slices take ~94 us, so critical(true) is not appropriate here.
-                            sliceEval = LINKER.downcallHandle(
-                                find(lookup, "cs_wg_slice_eval"),
-                                FunctionDescriptor.of(
-                                    ValueLayout.JAVA_INT,
-                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
-                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                                    ValueLayout.ADDRESS, ValueLayout.JAVA_LONG
-                                )
-                            );
-                            ok = true;
-                            status = "enabled (" + path.getFileName() + ", abi=" + version + ")";
-                        }
+                        bankCreate = LINKER.downcallHandle(
+                            find(lookup, "cs_noise_bank_create"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
+                        );
+                        bankDestroy = LINKER.downcallHandle(
+                            find(lookup, "cs_noise_bank_destroy"),
+                            FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG)
+                        );
+                        programCreate = LINKER.downcallHandle(
+                            find(lookup, "cs_wg_program_create"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
+                        );
+                        programDestroy = LINKER.downcallHandle(
+                            find(lookup, "cs_wg_program_destroy"),
+                            FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG)
+                        );
+                        scratchBytes = LINKER.downcallHandle(
+                            find(lookup, "cs_wg_program_scratch_bytes"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
+                        );
+                        // Non-critical: blended slices take ~94 us, so critical(true) is not appropriate here.
+                        sliceEval = LINKER.downcallHandle(
+                            find(lookup, "cs_wg_slice_eval"),
+                            FunctionDescriptor.of(
+                                ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+                                ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                                ValueLayout.ADDRESS, ValueLayout.JAVA_LONG
+                            )
+                        );
+                        ok = true;
+                        status = "enabled (" + path.getFileName() + ", abi=" + version + ")";
                     }
                 }
             }

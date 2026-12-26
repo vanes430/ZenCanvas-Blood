@@ -26,7 +26,7 @@ immutable noise bank, compiled density tape, one-call slice evaluation with lazy
 DAG sharing, `RANGE_CHOICE` short-circuit and zero allocation during eval. Bit-exact `double` math
 (Blood emits `-ffp-contract=off`).
 
-- `-Dcanvas.stream.noise=auto|on|off` (default `auto`)
+Native noise is always enabled when `libcanvas_stream` is loaded (no toggle flag).
 - `-Dcanvas.stream.noise.verify=true` debug dual-run.
 
 ## Layout / build
