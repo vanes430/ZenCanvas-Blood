@@ -13,6 +13,8 @@ priv shareable extern service RegionSys {
     priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
     priv fn mkstemp(@ptr mut template: [u8]) -> i32 fails { std.os.Errno } = "mkstemp";
     priv fn time(t: Option<std.ffi.MutPtr<i64>>) -> i64 = "time";
+    /// Bulk-copies `src` to `dst` (C `memcpy(dst, src_ptr, src_len)`).
+    priv fn copy_out(dst: std.ffi.MutPtr<u8>, src: [u8]) -> std.ffi.MutPtr<u8> = "memcpy";
 }
 
 priv fn now_seconds() -> u32 needs { RegionSys } {

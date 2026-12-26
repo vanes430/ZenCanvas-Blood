@@ -31,6 +31,17 @@ compression wrappers, Paper oversized `.nbt` metadata, logging and API objects.
 - `-Dcanvas.stream.library=/path/to/libcanvas_stream.so` overrides the bundled library.
 - Fallback to the original Java path if region ABI is absent/unavailable.
 
+### Opt-in B_LINEAR format (`-Dcanvas.region.format=b_linear`)
+
+Default is `anvil` (`.mca`/`.mcc`). With `-Dcanvas.region.format=b_linear` (restart-only),
+`RegionFileStorage` uses `r.X.Z.b_linear` and `RegionFile` bypasses `RegionFileVersion`:
+chunks are stored as raw NBT in a Blood-native linear region (`src/region/linear.blood`,
+`cs_region_open_linear`). Layout: 512-byte `BLIN` v1 header with 16 bucket entries; 16 buckets ×
+64 slots; each bucket is one Zstd frame (`std.compress.zstd`) appended on `flush` and rewritten by
+updating its 16-byte header entry. Writes are buffered in memory until flush/close; old bucket
+blobs are not compacted yet. B_LINEAR and Anvil do not convert to each other (use a fresh world
+or change format before opening a world).
+
 ## 3. Native MC 26.1.2 noise & density-slice tape evaluator
 
 Implemented in Blood (`src/noise/{abi,bank,eval,math,program,raw,reader}.blood`) and exposed

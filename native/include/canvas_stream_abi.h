@@ -72,6 +72,13 @@ CS_EXPORT uint32_t cs_region_abi_version(void);
 
 /* Returns an opaque handle, or 0 on failure. folder is the region directory. */
 CS_EXPORT uint64_t cs_region_open(const char *path, const char *folder, int sync, int version_id);
+/*
+ * Opens/creates an opt-in Blood-native B_LINEAR single-file region (<path>, usually
+ * r.X.Z.b_linear). Returns a bit-63-tagged opaque handle (0 on failure). Writes are
+ * buffered in memory until cs_region_flush / cs_region_close. The handle works with
+ * cs_region_close/get/put/clear/has/exists/flush; cs_region_file_exists is unchanged.
+ */
+CS_EXPORT uint64_t cs_region_open_linear(const char *path, const char *folder, int sync, int version_id);
 CS_EXPORT int cs_region_close(uint64_t handle);
 
 /*

@@ -26,6 +26,7 @@ public final class RegionStreamNative {
     public static final int ABI_VERSION = 1;
     public static final String PROPERTY = "canvas.stream.region";
     public static final String LIBRARY_PROPERTY = "canvas.stream.library";
+    public static final String FORMAT_PROPERTY = "canvas.region.format";
 
     public static final int OK = 0;
     public static final int ERR_IO = -2;
@@ -36,6 +37,7 @@ public final class RegionStreamNative {
     private static final Linker LINKER = Linker.nativeLinker();
     private static final Arena LIBRARY_ARENA = Arena.ofShared();
     private static final boolean AVAILABLE;
+    private static final boolean LINEAR;
     private static final String STATUS;
     private static final MethodHandle OPEN;
     private static final MethodHandle GET;
@@ -46,6 +48,7 @@ public final class RegionStreamNative {
     private static final MethodHandle FLUSH;
     private static final MethodHandle CLOSE;
     private static final MethodHandle FILE_EXISTS;
+    private static final MethodHandle OPEN_LINEAR;
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
@@ -63,11 +66,17 @@ public final class RegionStreamNative {
 
     static {
         boolean ok = false;
+        boolean linear = false;
         String status = "disabled";
-        MethodHandle open = null, get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null;
+        MethodHandle open = null, get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null, openLinear = null;
         try {
+            String format = System.getProperty(FORMAT_PROPERTY, "anvil").trim().toLowerCase(Locale.ROOT);
+            boolean wantLinear = "b_linear".equals(format) || "blinear".equals(format);
+            boolean formatAnvil = "anvil".equals(format) || "mca".equals(format);
             String mode = System.getProperty(PROPERTY, "auto").trim().toLowerCase(Locale.ROOT);
-            if ("off".equals(mode) || "false".equals(mode) || "0".equals(mode)) {
+            if (!wantLinear && !formatAnvil) {
+                status = "unknown -D" + FORMAT_PROPERTY + " value '" + format + "'";
+            } else if ("off".equals(mode) || "false".equals(mode) || "0".equals(mode)) {
                 status = "disabled by -D" + PROPERTY + "=off";
             } else if (!"auto".equals(mode) && !"on".equals(mode) && !"true".equals(mode) && !"1".equals(mode)) {
                 status = "unknown -D" + PROPERTY + " value '" + mode + "'";
@@ -133,8 +142,23 @@ public final class RegionStreamNative {
                                 find(lookup, "cs_region_file_exists"),
                                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
                             );
-                            ok = true;
-                            status = "enabled (" + path.getFileName() + ", abi=" + version + ")";
+                            if (wantLinear) {
+                                Optional<MemorySegment> linearSymbol = lookup.find("cs_region_open_linear");
+                                if (linearSymbol.isEmpty()) {
+                                    status = "b_linear requested but library has no cs_region_open_linear";
+                                } else {
+                                    openLinear = LINKER.downcallHandle(
+                                        linearSymbol.get(),
+                                        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+                                    );
+                                    ok = true;
+                                    linear = true;
+                                    status = "enabled (" + path.getFileName() + ", abi=" + version + ", format=b_linear)";
+                                }
+                            } else {
+                                ok = true;
+                                status = "enabled (" + path.getFileName() + ", abi=" + version + ")";
+                            }
                         }
                     }
                 }
@@ -144,6 +168,7 @@ public final class RegionStreamNative {
             ok = false;
         }
         AVAILABLE = ok;
+        LINEAR = linear;
         STATUS = status;
         OPEN = open;
         GET = get;
@@ -154,6 +179,7 @@ public final class RegionStreamNative {
         FLUSH = flush;
         CLOSE = close;
         FILE_EXISTS = fileExists;
+        OPEN_LINEAR = openLinear;
     }
 
     private RegionStreamNative() {
@@ -165,6 +191,11 @@ public final class RegionStreamNative {
 
     public static String status() {
         return STATUS;
+    }
+
+    /** True when -Dcanvas.region.format=b_linear is active and the native library supports it. */
+    public static boolean isLinear() {
+        return LINEAR && AVAILABLE;
     }
 
     public static boolean fileExists(final Path path) {
@@ -186,7 +217,9 @@ public final class RegionStreamNative {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment p = arena.allocateFrom(path.toAbsolutePath().toString());
             MemorySegment f = arena.allocateFrom(folder.toAbsolutePath().toString());
-            long handle = (long) OPEN.invokeExact(p, f, sync ? 1 : 0, versionId);
+            long handle = LINEAR
+                ? (long) OPEN_LINEAR.invokeExact(p, f, sync ? 1 : 0, versionId)
+                : (long) OPEN.invokeExact(p, f, sync ? 1 : 0, versionId);
             if (handle == 0L) {
                 throw new IOException("native region open failed for " + path);
             }
