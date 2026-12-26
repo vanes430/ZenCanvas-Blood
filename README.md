@@ -7,13 +7,12 @@ evaluator.
 ## Project Info
 
 - **Native Blood library** (`native/`, package `zencanvas.blood.native`):
-  - zlib-wrapped deflate via `std.compress.deflate`
   - native noise and density-slice tape evaluator, **22,496 bit-exact** comparisons vs Java
-  - native region backends: Anvil engine and **B_LINEAR** (hardcoded; no format flag)
+  - native **B_LINEAR** region backend (hardcoded; no Anvil/zlib fallback backend)
 - **B_LINEAR storage**: `r.X.Z.b_linear`, 16×64 chunk buckets, Zstd compression via Blood
   `std.compress.zstd`, raw NBT payloads staged through `.b_linear.swp`, auto-compaction on close.
 - **Chunk-load optimizations**: single-pass block counting, palette remap cache, fast chunk-read
-  stream, zero-copy zlib ABI slices, FFM scratch cleanup.
+  stream, exact-buffer FFM region reads, parallel region close.
 - **Base: Minecraft 26.1.2** (do not port 26.4-only APIs or legacy Linear formats).
 
 ### Benchmark (Chunky radius 2000 = 63,001 chunks)
@@ -51,13 +50,11 @@ Requires **Blood 0.0.23+** (`https://github.com/anomalyco/blood`, default `~/.bl
 ```
 
 Native build only: `bash native/build.sh /tmp/canvas-native`. See `native/README.md` for the native
-layer and `native/smoke/` for the smoke tests (`NativeZlibSmoke`, `RegionStreamSmoke`,
-`NoiseParitySmoke`).
+layer and `native/smoke/` for the smoke tests (`RegionStreamSmoke`, `NoiseParitySmoke`).
 
 **Storage note:** ZenCanvas-Blood hardcodes **B_LINEAR**; old `.mca` worlds are not converted or
-read in this mode (back them up first). A clean shutdown flushes and compacts; an unclean crash replays the journaled `.swp` on next open. Native stream toggles (`-Dcanvas.stream.native`,
-`-Dcanvas.stream.noise`, `-Dcanvas.stream.region`) remain for fallback/debug; B_LINEAR format
-selection has no flag.
+read in this mode (back them up first). A clean shutdown flushes and compacts; an unclean crash replays the journaled `.swp` on next open. Native noise toggle (`-Dcanvas.stream.noise`) remains for debug; B_LINEAR is the only
+native region format and has no flag.
 
 **License:** follows upstream **GNU GPL-3.0**; Blood is MIT. Provenance details are in
 `native/README.md`.

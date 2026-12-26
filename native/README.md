@@ -1,77 +1,46 @@
 # Native stream layer (Blood)
 
-ZenCanvas-Blood's native streaming layer is written in **Blood** and built as one cdylib,
-`libcanvas_stream` (`zencanvas.blood.native`), called from Java 25 through Panama FFM. It replaces
-the earlier C implementation and exports the same `canvas_stream_abi.h` C ABI:
+ZenCanvas-Blood's native layer is written in **Blood** and built as one cdylib,
+`libcanvas_stream` (`zencanvas.blood.native`), called from Java 25 through Panama FFM.
 
-## 1. zlib deflate codec
+## 1. B_LINEAR region storage (hardcoded)
 
-`RegionFileVersion` id 2 (`"deflate"`, the default `region-file-compression`) uses the Blood
-`std.compress.deflate` codec through `cs_abi_version` / `cs_zlib_bound` / `cs_zlib_deflate` /
-`cs_zlib_inflate`. Gzip/none/LZ4 remain Java.
+`src/region/{abi,io,linear,types}.blood` implements the only native region format:
 
-- `-Dcanvas.stream.native=auto|on|off` (default `auto`)
-- `-Dcanvas.stream.deflateLevel=0..9` (default 6)
-- 32 MiB inflate cap, JDK-compatible error mapping, automatic fallback to JDK streams.
+- `r.X.Z.b_linear`: 512-byte `BLIN` v1 header, 16 buckets x 64 chunks, Zstd-compressed buckets
+  (Blood `std.compress.zstd` streaming encoder with `window_log=22`).
+- Writes stage raw NBT payloads in `r.X.Z.b_linear.swp` (journaled records, `pwrite_raw`), replayed
+  on next open after an unclean shutdown. `flush`/`close` compresses dirty buckets and compacts
+  dead blobs; the swap is removed after a clean close.
+- Java is format-blind: `RegionFile` exchanges raw NBT streams and `RegionFileStorage` uses
+  `.b_linear` unconditionally. There is no Anvil engine, no zlib codec, and no format flag in the
+  native library.
+- ABI: `cs_region_abi_version`, `cs_region_open_linear`, `cs_region_close`, `cs_region_get`,
+  `cs_region_put`, `cs_region_clear`, `cs_region_has`, `cs_region_exists`, `cs_region_flush`,
+  `cs_region_file_exists`.
 
-Implementation: `src/zlib/{abi,bound,codec,raw,status}.blood`.
+## 2. Native MC 26.1.2 noise & density-slice tape evaluator
 
-## 2. Native Anvil region streaming (`.mca` + external `.mcc`)
-
-Implemented in Blood (`src/region/{abi,engine,io,types}.blood`) and exposed as
-`cs_region_abi_version`, `cs_region_open/close/flush/get/put/clear/has/exists`,
-`cs_region_file_exists`.
-
-When enabled, `RegionFile` and `RegionFileStorage` delegate all region file access to native:
-opening, header/sector allocation, record reads/writes (including temp+rename `.mcc` for chunks
->= 256 sectors), clear, sync/close and `.mca` existence checks. Java keeps NBT parse/serialize,
-compression wrappers, Paper oversized `.nbt` metadata, logging and API objects.
-
-- `-Dcanvas.stream.region=auto|on|off` (default `auto`)
-- `-Dcanvas.stream.library=/path/to/libcanvas_stream.so` overrides the bundled library.
-- Fallback to the original Java path if region ABI is absent/unavailable.
-
-### B_LINEAR format (hardcoded, managed by Blood)
-
-The server JVM is format-blind: `RegionFileStorage` always uses `r.X.Z.b_linear`, `RegionFile`
-exchanges raw NBT streams, and Blood owns compression/layout (`src/region/linear.blood`,
-`cs_region_open_linear`). No format flag is needed or read. Layout: 512-byte `BLIN` v1 header with
-16 bucket entries; 16 buckets × 64 slots; raw payloads are staged in `r.X.Z.b_linear.swp` via
-pwrite/pread during generation/runtime, and on `flush`/`close` dirty buckets are serialized and
-compressed as Zstd frames (`std.compress.zstd`) into the master `.b_linear`; the swap is removed
-after close and overgrown masters are compacted on close. Existing `.mca` worlds are not
-converted and are not read in B_LINEAR mode (back them up before switching). The Anvil Blood
-engine/ABI remains exported for compatibility/smoke tests.
-
-## 3. Native MC 26.1.2 noise & density-slice tape evaluator
-
-Implemented in Blood (`src/noise/{abi,bank,eval,math,program,raw,reader}.blood`) and exposed
-through `cs_noise_*` / `cs_wg_*`: immutable noise bank, compiled density tape, one-call slice
-evaluation with lazy per-Y memoization, DAG sharing, `RANGE_CHOICE` short-circuit and zero
-allocation during evaluation. Bit-exact `double` math (Blood emits `-ffp-contract=off`).
+`src/noise/{abi,bank,eval,math,program,raw,reader}.blood` exports `cs_noise_*` / `cs_wg_*`:
+immutable noise bank, compiled density tape, one-call slice evaluation with lazy per-Y memoization,
+DAG sharing, `RANGE_CHOICE` short-circuit and zero allocation during eval. Bit-exact `double` math
+(Blood emits `-ffp-contract=off`).
 
 - `-Dcanvas.stream.noise=auto|on|off` (default `auto`)
-- `-Dcanvas.stream.noise.verify=true` debug dual-run (not for benchmarks).
+- `-Dcanvas.stream.noise.verify=true` debug dual-run.
 
-Java integration lives in `io.canvasmc.canvas.stream.{StreamNative,NativeZlib,RegionStreamNative,NoiseNative}`
-and the density/noise/region patches. Unsupported tape ops/spline/End stay on the Java path, and
-blended chunks stay Java.
+## Layout / build
 
-## Layout
+- `package.blood` — `zencanvas.blood.native`
+- `src/region/`, `src/noise/` — modular Blood implementations
+- `include/canvas_stream_abi.h` — versioned C ABI
+- `smoke/RegionStreamSmoke.java`, `smoke/NoiseParitySmoke.java` — CI smoke/parity tests
+- `build.sh` — `blood build zencanvas.blood.native --emit cdylib --release`
 
-- `package.blood` — Blood package (`zencanvas.blood.native`, all `cs_*` C ABI exports)
-- `src/zlib/`, `src/region/`, `src/noise/` — modular Blood implementations
-- `include/canvas_stream_abi.h` — versioned C ABI (`CS_ABI_VERSION=1`, `CS_REGION_ABI_VERSION=1`, `CS_NOISE_ABI_VERSION=1`)
-- `smoke/NativeZlibSmoke.java`, `smoke/RegionStreamSmoke.java`, `smoke/NoiseParitySmoke.java` — smoke/parity tests
-- `build.sh` — builds `<out>/<os>-<arch>/libcanvas_stream.{so,dylib,dll}` with Blood
-
-## Build
-
-Needs Blood (`https://github.com/anomalyco/blood`, installed at `~/.blood/bin/blood` or `BLOOD_BIN`)
-and Clang 16+ for Blood's native codegen.
+Needs Blood (`https://github.com/anomalyco/blood`, default `~/.blood/bin/blood` or `BLOOD_BIN`) and
+Clang 16+.
 
 ```sh
 bash native/build.sh /tmp/canvas-native
-# or in the repo:
 ./gradlew createPaperclipJar --offline
 ```

@@ -18,13 +18,12 @@ import java.util.Locale;
 import java.util.Optional;
 
 /**
- * Panama FFM bridge to the native Anvil region streaming engine in libcanvas_stream.
- * When enabled, RegionFile delegates all .mca/.mcc reads and writes here so Java never
- * opens or touches region file contents directly.
+ * Panama FFM bridge to the Blood-native B_LINEAR region engine in libcanvas_stream.
+ * RegionFile delegates every read/write/clear/flush/close to this hardcoded backend;
+ * Java never parses or writes region file contents directly.
  */
 public final class RegionStreamNative {
     public static final int ABI_VERSION = 1;
-    public static final String PROPERTY = "canvas.stream.region";
     public static final String LIBRARY_PROPERTY = "canvas.stream.library";
 
     public static final int OK = 0;
@@ -36,9 +35,7 @@ public final class RegionStreamNative {
     private static final Linker LINKER = Linker.nativeLinker();
     private static final Arena LIBRARY_ARENA = Arena.ofShared();
     private static final boolean AVAILABLE;
-    private static final boolean LINEAR;
     private static final String STATUS;
-    private static final MethodHandle OPEN;
     private static final MethodHandle GET;
     private static final MethodHandle PUT;
     private static final MethodHandle CLEAR;
@@ -65,96 +62,72 @@ public final class RegionStreamNative {
 
     static {
         boolean ok = false;
-        boolean linear = false;
-        String status = "disabled";
-        MethodHandle open = null, get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null, openLinear = null;
+        String status = "not loaded";
+        MethodHandle get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null, openLinear = null;
         try {
-            final boolean wantLinear = true;
-            String mode = System.getProperty(PROPERTY, "auto").trim().toLowerCase(Locale.ROOT);
-            if ("off".equals(mode) || "false".equals(mode) || "0".equals(mode)) {
-                status = "disabled by -D" + PROPERTY + "=off";
-            } else if (!"auto".equals(mode) && !"on".equals(mode) && !"true".equals(mode) && !"1".equals(mode)) {
-                status = "unknown -D" + PROPERTY + " value '" + mode + "'";
+            Path path = resolveLibrary();
+            if (path == null) {
+                status = "no bundled library for " + platform();
             } else {
-                Path path = resolveLibrary();
-                if (path == null) {
-                    status = "no bundled library for " + platform();
+                SymbolLookup lookup = SymbolLookup.libraryLookup(path, LIBRARY_ARENA);
+                var abiSymbol = lookup.find("cs_region_abi_version");
+                if (abiSymbol.isEmpty()) {
+                    status = "library has no region ABI";
                 } else {
-                    SymbolLookup lookup = SymbolLookup.libraryLookup(path, LIBRARY_ARENA);
-                    var abiSymbol = lookup.find("cs_region_abi_version");
-                    if (abiSymbol.isEmpty()) {
-                        status = "library has no region ABI";
+                    MethodHandle abi = LINKER.downcallHandle(abiSymbol.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT));
+                    int version = (int) abi.invokeExact();
+                    if (version != ABI_VERSION) {
+                        status = "ABI mismatch: library=" + version + ", expected=" + ABI_VERSION;
                     } else {
-                        MethodHandle abi = LINKER.downcallHandle(abiSymbol.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT));
-                        int version = (int) abi.invokeExact();
-                        if (version != ABI_VERSION) {
-                            status = "ABI mismatch: library=" + version + ", expected=" + ABI_VERSION;
-                        } else {
-                            open = LINKER.downcallHandle(
-                                find(lookup, "cs_region_open"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
-                            );
-                            get = LINKER.downcallHandle(
-                                find(lookup, "cs_region_get"),
-                                FunctionDescriptor.of(
-                                    ValueLayout.JAVA_INT,
-                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                                    ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
-                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
-                                ),
-                                Linker.Option.critical(true)
-                            );
-                            put = LINKER.downcallHandle(
-                                find(lookup, "cs_region_put"),
-                                FunctionDescriptor.of(
-                                    ValueLayout.JAVA_INT,
-                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                                    ValueLayout.ADDRESS, ValueLayout.JAVA_LONG
-                                ),
-                                Linker.Option.critical(true)
-                            );
-                            clear = LINKER.downcallHandle(
-                                find(lookup, "cs_region_clear"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
-                            );
-                            has = LINKER.downcallHandle(
-                                find(lookup, "cs_region_has"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
-                            );
-                            exists = LINKER.downcallHandle(
-                                find(lookup, "cs_region_exists"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
-                            );
-                            flush = LINKER.downcallHandle(
-                                find(lookup, "cs_region_flush"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
-                            );
-                            close = LINKER.downcallHandle(
-                                find(lookup, "cs_region_close"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
-                            );
-                            fileExists = LINKER.downcallHandle(
-                                find(lookup, "cs_region_file_exists"),
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
-                            );
-                            if (wantLinear) {
-                                Optional<MemorySegment> linearSymbol = lookup.find("cs_region_open_linear");
-                                if (linearSymbol.isEmpty()) {
-                                    status = "b_linear requested but library has no cs_region_open_linear";
-                                } else {
-                                    openLinear = LINKER.downcallHandle(
-                                        linearSymbol.get(),
-                                        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
-                                    );
-                                    ok = true;
-                                    linear = true;
-                                    status = "enabled (" + path.getFileName() + ", abi=" + version + ", format=b_linear)";
-                                }
-                            } else {
-                                ok = true;
-                                status = "enabled (" + path.getFileName() + ", abi=" + version + ")";
-                            }
-                        }
+                        get = LINKER.downcallHandle(
+                            find(lookup, "cs_region_get"),
+                            FunctionDescriptor.of(
+                                ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+                            ),
+                            Linker.Option.critical(true)
+                        );
+                        put = LINKER.downcallHandle(
+                            find(lookup, "cs_region_put"),
+                            FunctionDescriptor.of(
+                                ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                ValueLayout.ADDRESS, ValueLayout.JAVA_LONG
+                            ),
+                            Linker.Option.critical(true)
+                        );
+                        clear = LINKER.downcallHandle(
+                            find(lookup, "cs_region_clear"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+                        );
+                        has = LINKER.downcallHandle(
+                            find(lookup, "cs_region_has"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+                        );
+                        exists = LINKER.downcallHandle(
+                            find(lookup, "cs_region_exists"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+                        );
+                        flush = LINKER.downcallHandle(
+                            find(lookup, "cs_region_flush"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
+                        );
+                        close = LINKER.downcallHandle(
+                            find(lookup, "cs_region_close"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
+                        );
+                        fileExists = LINKER.downcallHandle(
+                            find(lookup, "cs_region_file_exists"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
+                        );
+                        openLinear = LINKER.downcallHandle(
+                            find(lookup, "cs_region_open_linear"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+                        );
+                        ok = true;
+                        status = "enabled (" + path.getFileName() + ", abi=" + version + ", format=b_linear)";
                     }
                 }
             }
@@ -163,9 +136,7 @@ public final class RegionStreamNative {
             ok = false;
         }
         AVAILABLE = ok;
-        LINEAR = linear;
         STATUS = status;
-        OPEN = open;
         GET = get;
         PUT = put;
         CLEAR = clear;
@@ -188,11 +159,6 @@ public final class RegionStreamNative {
         return STATUS;
     }
 
-    /** True when -Dcanvas.region.format=b_linear is active and the native library supports it. */
-    public static boolean isLinear() {
-        return LINEAR && AVAILABLE;
-    }
-
     public static boolean fileExists(final Path path) {
         if (!AVAILABLE) {
             return Files.exists(path);
@@ -207,7 +173,7 @@ public final class RegionStreamNative {
 
     public static long open(final Path path, final Path folder, final boolean sync, final int versionId) throws IOException {
         if (!AVAILABLE) {
-            throw new IOException("native region streaming is not enabled");
+            throw new IOException("Blood B_LINEAR native region backend is unavailable: " + STATUS);
         }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment p = arena.allocateFrom(path.toAbsolutePath().toString());

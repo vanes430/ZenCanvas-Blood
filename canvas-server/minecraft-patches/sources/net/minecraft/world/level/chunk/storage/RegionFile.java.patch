@@ -35,7 +35,7 @@
          this.offsets.limit(1024);
          this.header.position(4096);
          this.timestamps = this.header.asIntBuffer();
-+        // Canvas start - native region streaming: Java never opens .mca when this is enabled
++        // Canvas Blood - B_LINEAR is hardcoded: Java delegates every region operation to Blood
 +        if (io.canvasmc.canvas.stream.RegionStreamNative.isEnabled()) {
 +            this.usedSectors.force(0, 2);
 +            this.file = null;

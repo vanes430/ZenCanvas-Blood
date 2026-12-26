@@ -21,8 +21,8 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Panama FFM bridge to the native MC 26.1.2 noise & density-slice tape evaluator in
- * libcanvas_stream. Mirrors the loader/property conventions of {@link StreamNative}
- * and {@link RegionStreamNative}; the shared library is resolved through
+ * libcanvas_stream. Mirrors the loader/property conventions of
+ * {@link RegionStreamNative}; the shared library is resolved through
  * {@code -Dcanvas.stream.library}.
  *
  * <p>The slice evaluator uses a non-critical downcall (blended slices take ~94 us) with

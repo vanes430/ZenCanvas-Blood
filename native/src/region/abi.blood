@@ -1,19 +1,10 @@
-/// Exported C ABI (`cs_region_*`) over the pure-Blood Anvil region engine.
-/// Handles are opaque `std.hot` shared boxes holding one `Region`. Every call leases the box
-/// exclusively (retrying briefly when another thread is inside a call), which is the per-handle
-/// mutual exclusion; `close` retires the box and closes the descriptor.
+/// Exported C ABI (`cs_region_*`) for the Blood-native B_LINEAR region format.
+/// Handles are opaque tagged `std.hot` boxes holding one `LinearRegion`.
 namespace regionstream
 
-priv const REGION_KEY: std.hot.BoxKey<Region> = std.hot.box_key<Region>()
 priv const LINEAR_REGION_KEY: std.hot.BoxKey<LinearRegion> = std.hot.box_key<LinearRegion>()
-/// Bit 63 of a handle selects the B_LINEAR backend; the low 63 bits are the raw hot box handle.
 priv const LINEAR_HANDLE_TAG: u64 = 0x8000_0000_0000_0000u64
 priv const LINEAR_HANDLE_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
-
-priv struct Held {
-    priv lease: std.hot.BoxLease<Region>,
-    priv state: Region,
-}
 
 priv struct LinearHeld {
     priv lease: std.hot.BoxLease<LinearRegion>,
@@ -21,41 +12,13 @@ priv struct LinearHeld {
 }
 
 priv fn cstr_to_owned(c: std.ffi.CStr) -> Option<str> {
-    let s: str = try {
-        c.to_str()?
-    } catch {
-        std.Malformed { .. } => return .None,
-    }
+    let s: str = try { c.to_str()? } catch { std.Malformed { .. } => return .None }
     .Some(s)
-}
-
-priv fn claim(handle: u64) -> Result<Held, i32> needs { std.sys.Clock } {
-    if handle == 0u64 { return .Err(CS_ERR_INVALID_ARG) }
-    loop {
-        match std.hot.try_box_lease<Region>(handle, REGION_KEY) {
-            .Claimed { value: pair } => {
-                let (lease, state) = move pair
-                return .Ok(Held { lease, state })
-            },
-            .Invalid => return .Err(CS_ERR_INVALID_ARG),
-            .Busy => {
-                std.sys.Clock.sleep(std.time.nanos(200_000u64))
-            },
-        }
-    }
-}
-
-priv fn put_back(move h: Held) {
-    let Held { lease, state } = move h
-    std.hot.box_restore(move lease, move state)
 }
 
 priv fn claim_linear(handle: u64) -> Result<LinearHeld, i32> needs { std.sys.Clock } {
     let masked: u64 = handle & LINEAR_HANDLE_MASK
     let full: u64 = handle
-    // `std.hot` handles pack a 28-bit image tag into bits [63:36], so an image whose tag has
-    // bit 63 set mints raw handles that already carry the linear tag bit. Try the masked raw
-    // handle first; only if that is invalid, the unmasked value alone is the real raw handle.
     let use_full: bool = false
     loop {
         let raw: u64 = if use_full { full } else { masked }
@@ -98,42 +61,6 @@ pub fn c_region_file_exists(path: Option<std.ffi.CStr>) -> i32 {
     }
 }
 
-@export("cs_region_open")
-pub fn c_region_open(
-    path: Option<std.ffi.CStr>,
-    folder: Option<std.ffi.CStr>,
-    sync: i32,
-    version_id: i32,
-) -> u64 {
-    let p: str = match path {
-        .Some(c) => match cstr_to_owned(c) {
-            .Some(s) => s,
-            .None => return 0u64,
-        },
-        .None => return 0u64,
-    }
-    let f: str = match folder {
-        .Some(c) => match cstr_to_owned(c) {
-            .Some(s) => s,
-            .None => return 0u64,
-        },
-        .None => return 0u64,
-    }
-    provide { std.os.Libc, std.os.FdAtSys, RegionSys } {
-        let reg: Region = match open_region(move p, move f, sync != 0i32, version_id) {
-            .Some(v) => v,
-            .None => return 0u64,
-        }
-        match std.hot.try_box_new_shared_with_key<Region>(move reg, REGION_KEY) {
-            .Ok(h) => h,
-            .Err(lost) => {
-                let _ = close_region(lost)
-                0u64
-            },
-        }
-    }
-}
-
 @export("cs_region_open_linear")
 pub fn c_region_open_linear(
     path: Option<std.ffi.CStr>,
@@ -173,31 +100,14 @@ pub fn c_region_open_linear(
 @export("cs_region_close")
 pub fn c_region_close(handle: u64) -> i32 {
     if handle == 0u64 { return CS_ERR_INVALID_ARG }
-    if (handle & LINEAR_HANDLE_TAG) != 0u64 {
-        provide { std.Unsafe, std.os.Libc, RegionSys, std.sys.Clock.Live } {
-            match claim_linear(handle) {
-                .Ok(h) => {
-                    let LinearHeld { lease, state } = move h
-                    std.hot.box_retire(move lease)
-                    return close_linear(mut state)
-                },
-                .Err(_) => {},
-            }
-        }
-    }
-    provide { std.os.Libc, RegionSys, std.sys.Clock.Live } {
-        loop {
-            match std.hot.try_box_lease<Region>(handle, REGION_KEY) {
-                .Claimed { value: pair } => {
-                    let (lease, state) = move pair
-                    std.hot.box_retire(move lease)
-                    return close_region(state)
-                },
-                .Invalid => return CS_ERR_INVALID_ARG,
-                .Busy => {
-                    std.sys.Clock.sleep(std.time.nanos(200_000u64))
-                },
-            }
+    provide { std.Unsafe, std.os.Libc, RegionSys, std.sys.Clock.Live } {
+        match claim_linear(handle) {
+            .Ok(h) => {
+                let LinearHeld { lease, state } = move h
+                std.hot.box_retire(move lease)
+                close_linear(mut state)
+            },
+            .Err(code) => code,
         }
     }
 }
@@ -218,42 +128,15 @@ pub fn c_region_get(
         .None => return CS_ERR_INVALID_ARG,
     }
     provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        if (handle & LINEAR_HANDLE_TAG) != 0u64 {
-            match claim_linear(handle) {
-                .Ok(h) => {
-                    let held: LinearHeld = move h
-                    let rc: i32 = read_chunk_linear_locked(
-                        mut held.state,
-                        x,
-                        z,
-                        out,
-                        out_cap.to_u64(),
-                        len_ptr,
-                        out_version,
-                        out_external,
-                    )
-                    put_back_linear(move held)
-                    return rc
-                },
-                .Err(_) => {},
-            }
+        match claim_linear(handle) {
+            .Ok(h) => {
+                let held: LinearHeld = move h
+                let rc: i32 = read_chunk_linear_locked(mut held.state, x, z, out, out_cap.to_u64(), len_ptr, out_version, out_external)
+                put_back_linear(move held)
+                rc
+            },
+            .Err(code) => code,
         }
-        let held: Held = match claim(handle) {
-            .Ok(h) => move h,
-            .Err(code) => return code,
-        }
-        let rc: i32 = read_chunk_locked(
-            held.state,
-            x,
-            z,
-            out,
-            out_cap.to_u64(),
-            len_ptr,
-            out_version,
-            out_external,
-        )
-        put_back(move held)
-        rc
     }
 }
 
@@ -272,119 +155,74 @@ pub fn c_region_put(
     }
     if len_u64 < 5u64 { return CS_ERR_INVALID_ARG }
     provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        if (handle & LINEAR_HANDLE_TAG) != 0u64 {
-            match claim_linear(handle) {
-                .Ok(h) => {
-                    let held: LinearHeld = move h
-                    let rc: i32 = put_linear_locked(mut held.state, x, z, src, len_u64)
-                    put_back_linear(move held)
-                    return rc
-                },
-                .Err(_) => {},
-            }
+        match claim_linear(handle) {
+            .Ok(h) => {
+                let held: LinearHeld = move h
+                let rc: i32 = put_linear_locked(mut held.state, x, z, src, len_u64)
+                put_back_linear(move held)
+                rc
+            },
+            .Err(code) => code,
         }
-        let held: Held = match claim(handle) {
-            .Ok(h) => move h,
-            .Err(code) => return code,
-        }
-        let rc: i32 = put_locked(mut held.state, x, z, src, len_u64)
-        put_back(move held)
-        rc
     }
 }
 
 @export("cs_region_clear")
 pub fn c_region_clear(handle: u64, x: i32, z: i32) -> i32 {
     provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        if (handle & LINEAR_HANDLE_TAG) != 0u64 {
-            match claim_linear(handle) {
-                .Ok(h) => {
-                    let held: LinearHeld = move h
-                    let rc: i32 = clear_linear_locked(mut held.state, x, z)
-                    put_back_linear(move held)
-                    return rc
-                },
-                .Err(_) => {},
-            }
+        match claim_linear(handle) {
+            .Ok(h) => {
+                let held: LinearHeld = move h
+                let rc: i32 = clear_linear_locked(mut held.state, x, z)
+                put_back_linear(move held)
+                rc
+            },
+            .Err(code) => code,
         }
-        let held: Held = match claim(handle) {
-            .Ok(h) => move h,
-            .Err(code) => return code,
-        }
-        let rc: i32 = clear_locked(mut held.state, x, z)
-        put_back(move held)
-        rc
     }
 }
 
 @export("cs_region_has")
 pub fn c_region_has(handle: u64, x: i32, z: i32) -> i32 {
     provide { std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        if (handle & LINEAR_HANDLE_TAG) != 0u64 {
-            match claim_linear(handle) {
-                .Ok(h) => {
-                    let held: LinearHeld = move h
-                    let present: bool = has_linear_locked(mut held.state, x, z)
-                    put_back_linear(move held)
-                    return if present { 1i32 } else { 0i32 }
-                },
-                .Err(_) => {},
-            }
+        match claim_linear(handle) {
+            .Ok(h) => {
+                let held: LinearHeld = move h
+                let present: bool = has_linear_locked(mut held.state, x, z)
+                put_back_linear(move held)
+                if present { 1i32 } else { 0i32 }
+            },
+            .Err(_) => 0i32,
         }
-        let held: Held = match claim(handle) {
-            .Ok(h) => move h,
-            .Err(_) => return 0i32,
-        }
-        let present: bool = has_locked(held.state, x, z)
-        put_back(move held)
-        if present { 1i32 } else { 0i32 }
     }
 }
 
 @export("cs_region_exists")
 pub fn c_region_exists(handle: u64, x: i32, z: i32) -> i32 {
     provide { std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        if (handle & LINEAR_HANDLE_TAG) != 0u64 {
-            match claim_linear(handle) {
-                .Ok(h) => {
-                    let held: LinearHeld = move h
-                    let present: bool = has_linear_locked(mut held.state, x, z)
-                    put_back_linear(move held)
-                    return if present { 1i32 } else { 0i32 }
-                },
-                .Err(_) => {},
-            }
+        match claim_linear(handle) {
+            .Ok(h) => {
+                let held: LinearHeld = move h
+                let present: bool = has_linear_locked(mut held.state, x, z)
+                put_back_linear(move held)
+                if present { 1i32 } else { 0i32 }
+            },
+            .Err(_) => 0i32,
         }
-        let held: Held = match claim(handle) {
-            .Ok(h) => move h,
-            .Err(_) => return 0i32,
-        }
-        let present: bool = exists_locked(held.state, x, z)
-        put_back(move held)
-        if present { 1i32 } else { 0i32 }
     }
 }
 
 @export("cs_region_flush")
 pub fn c_region_flush(handle: u64) -> i32 {
     provide { std.Unsafe, std.os.Libc, RegionSys, std.sys.Clock.Live } {
-        if (handle & LINEAR_HANDLE_TAG) != 0u64 {
-            match claim_linear(handle) {
-                .Ok(h) => {
-                    let held: LinearHeld = move h
-                    let rc: i32 = linear_flush_locked(mut held.state)
-                    put_back_linear(move held)
-                    return rc
-                },
-                .Err(_) => {},
-            }
+        match claim_linear(handle) {
+            .Ok(h) => {
+                let held: LinearHeld = move h
+                let rc: i32 = linear_flush_locked(mut held.state)
+                put_back_linear(move held)
+                rc
+            },
+            .Err(code) => code,
         }
-        let held: Held = match claim(handle) {
-            .Ok(h) => move h,
-            .Err(code) => return code,
-        }
-        let rc: i32 = flush_locked(held.state)
-        put_back(move held)
-        rc
     }
 }
