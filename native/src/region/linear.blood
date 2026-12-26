@@ -376,6 +376,7 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
         dchk += 1u64
     }
     if !any_dirty { return CS_OK }
+    let flushed: [u8; 16] = [0u8; 16]
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
@@ -402,7 +403,7 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
             r.comp_lens[b] = comp_len.to_u32()
             r.raw_lens[b] = raw_len.to_u32()
             r.file_size = off + comp_len
-            r.dirty[b] = 0u8
+            flushed[b] = 1u8
         }
         b += 1u64
     }
@@ -424,6 +425,11 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
         std.os.Errno { .. } => false,
     }
     if !hdr_ok || !fsync_fd(r.fd) { return CS_ERR_IO }
+    let cb: u64 = 0u64
+    while cb < LINEAR_BUCKETS {
+        if flushed[cb] != 0u8 { r.dirty[cb] = 0u8 }
+        cb += 1u64
+    }
     CS_OK
 }
 
@@ -506,7 +512,9 @@ priv fn close_linear(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.os.Libc
         let _ = close_fd(r.swap_fd)
         r.swap_fd = -1i32
     }
-    unlink_quiet(r.swap_path)
+    if rc == CS_OK {
+        unlink_quiet(r.swap_path)
+    }
     rc
 }
 
