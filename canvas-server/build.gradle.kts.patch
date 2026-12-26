@@ -66,7 +66,7 @@
      }
  }
  val log4jPlugins = sourceSets.create("log4jPlugins") {
-@@ -134,12 +_,14 @@
+@@ -134,12 +_,15 @@
  }
  
  dependencies {
@@ -106,7 +106,28 @@
      testImplementation("org.mockito:mockito-core:5.22.0")
      mockitoAgent("org.mockito:mockito-core:5.22.0") { isTransitive = false } // Configure mockito agent that is needed in newer java versions
      testImplementation("org.ow2.asm:asm-tree:9.9.1")
-@@ -188,22 +_,24 @@
+@@ -184,30 +_,50 @@
+     implementation("me.lucko:spark-paper:1.10.152")
+ }
+ 
++val nativeStreamDir = layout.buildDirectory.dir("native")
++val buildNativeStream by tasks.registering(Exec::class) {
++    group = "build"
++    description = "Builds the Panama FFM native zlib codec for the current platform"
++    val outputDir = nativeStreamDir.get().asFile
++    outputs.dir(outputDir)
++    inputs.dir(rootProject.file("native/vendor"))
++    inputs.dir(rootProject.file("native/src"))
++    inputs.dir(rootProject.file("native/include"))
++    inputs.file(rootProject.file("native/build.sh"))
++    commandLine("bash", rootProject.file("native/build.sh").absolutePath, outputDir.absolutePath)
++}
++tasks.processResources {
++    dependsOn(buildNativeStream)
++    from(nativeStreamDir) { into("native") }
++}
++
+ tasks.jar {
      manifest {
          val git = Git(rootProject.layout.projectDirectory.path)
          val mcVersion = rootProject.providers.gradleProperty("mcVersion").get()
@@ -138,6 +159,11 @@
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
+             "Git-Commit" to gitHash,
++            "Enable-Native-Access" to "ALL-UNNAMED",
+         )
+         for (tld in setOf("net", "com", "org")) {
+             attributes("$tld/bukkit", "Sealed" to true)
 @@ -289,17 +_,18 @@
      javaLauncher.set(project.javaToolchains.launcherFor {
          languageVersion.set(JavaLanguageVersion.of(25))

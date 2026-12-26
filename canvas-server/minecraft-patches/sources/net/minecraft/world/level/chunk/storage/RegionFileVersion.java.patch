@@ -1,6 +1,21 @@
 --- a/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
 +++ b/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
-@@ -34,7 +_,7 @@
+@@ -28,13 +_,21 @@
+     );
+     public static final RegionFileVersion VERSION_DEFLATE = register(
+         new RegionFileVersion(
+-            2, "deflate", in -> new FastBufferedInputStream(new InflaterInputStream(in)), out -> new BufferedOutputStream(new DeflaterOutputStream(out))
++            2,
++            "deflate",
++            // Canvas - native zlib fast path
++            in -> io.canvasmc.canvas.stream.NativeZlib.isEnabled()
++                ? io.canvasmc.canvas.stream.NativeZlib.inputStream(in)
++                : new FastBufferedInputStream(new InflaterInputStream(in)),
++            out -> io.canvasmc.canvas.stream.NativeZlib.isEnabled()
++                ? io.canvasmc.canvas.stream.NativeZlib.outputStream(out)
++                : new BufferedOutputStream(new DeflaterOutputStream(out))
+         )
+     );
      public static final RegionFileVersion VERSION_NONE = register(new RegionFileVersion(3, "none", FastBufferedInputStream::new, BufferedOutputStream::new));
      public static final RegionFileVersion VERSION_LZ4 = register(
          new RegionFileVersion(
@@ -9,3 +24,11 @@
          )
      );
      public static final RegionFileVersion VERSION_CUSTOM = register(new RegionFileVersion(127, null, in -> {
+@@ -78,6 +_,7 @@
+         RegionFileVersion version = VERSIONS_BY_NAME.get(optionName);
+         if (version != null) {
+             selected = version;
++            LOGGER.info("Region-file-compression: {} (native zlib: {})", optionName, io.canvasmc.canvas.stream.NativeZlib.status()); // Canvas - native zlib fast path
+         } else {
+             LOGGER.error(
+                 "Invalid `region-file-compression` value `{}` in server.properties. Please use one of: {}",
