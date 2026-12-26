@@ -55,8 +55,7 @@ layer and `native/smoke/` for the smoke tests (`NativeZlibSmoke`, `RegionStreamS
 `NoiseParitySmoke`).
 
 **Storage note:** ZenCanvas-Blood hardcodes **B_LINEAR**; old `.mca` worlds are not converted or
-read in this mode (back them up first). A clean shutdown flushes and compacts; an unclean crash may
-lose buffered swap writes. Native stream toggles (`-Dcanvas.stream.native`,
+read in this mode (back them up first). A clean shutdown flushes and compacts; an unclean crash replays the journaled `.swp` on next open. Native stream toggles (`-Dcanvas.stream.native`,
 `-Dcanvas.stream.noise`, `-Dcanvas.stream.region`) remain for fallback/debug; B_LINEAR format
 selection has no flag.
 

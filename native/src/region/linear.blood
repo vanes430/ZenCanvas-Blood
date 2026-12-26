@@ -22,6 +22,8 @@ priv const LINEAR_SLOTS_PER_BUCKET: u64 = 64u64
 priv const LINEAR_SLOT_COUNT: u64 = 1024u64
 /// Sanity cap for a decompressed bucket (prevents corrupt headers from forcing huge reads).
 priv const LINEAR_MAX_RAW_BUCKET: u64 = 268_435_456u64
+priv const LINEAR_SWAP_MAGIC: u32 = 0x31505753u32
+priv const LINEAR_SWAP_HDR: u64 = 16u64
 
 /// One open B_LINEAR region file. Held in an exclusive `std.hot` lease per C-ABI call.
 priv struct LinearRegion {
@@ -133,9 +135,8 @@ priv fn open_linear(
         }
     }
 
-    // Swap file holds raw payloads for writes made in this session (fast append + direct pread).
+    // Swap file holds journaled raw payloads (fast append + direct pread, replayed after a crash).
     let swap_path: str = "${path}.swp"
-    unlink_quiet(swap_path)
     let swap_fd: i32 = open_region_fd(swap_path, false)
     if swap_fd < 0i32 {
         let _ = close_fd(fd)
@@ -162,7 +163,53 @@ priv fn open_linear(
         swap_path,
         swap_size: 0u64,
     }
+    let state = state
+    if !linear_replay_swap(mut state) {
+        if state.swap_fd >= 0i32 { let _ = close_fd(state.swap_fd) }
+        let _ = close_fd(state.fd)
+        return .None
+    }
     .Some(move state)
+}
+
+/// Replays journaled swap records from a previous unclean shutdown. Records are
+/// [u32 magic "SWP1"][u32 chunkIdx][u32 len][u8 version][3 pad] + payload.
+/// Returns false only on an I/O error; a torn trailing record is ignored.
+priv fn linear_replay_swap(mut r: LinearRegion) -> bool needs { std.os.Libc } {
+    let size_opt: Option<u64> = fstat_size(r.swap_fd)
+    if size_opt is .None { return false }
+    let size: u64 = size_opt ?? 0u64
+    if size == 0u64 { r.swap_size = 0u64; return true }
+    let pos: u64 = 0u64
+    while pos + LINEAR_SWAP_HDR <= size {
+        let hdr: [u8; 16] = [0u8; 16]
+        let got: u64 = try { pread_slice(r.swap_fd, mut hdr, pos)? } catch { std.os.Errno { .. } => return false }
+        if got != LINEAR_SWAP_HDR { break }
+        if linear_le32(hdr, 0u64) != LINEAR_SWAP_MAGIC { break }
+        let idx32: u32 = linear_le32(hdr, 4u64)
+        let ln: u32 = linear_le32(hdr, 8u64)
+        let ver: u8 = hdr[12]
+        if idx32 >= LINEAR_SLOT_COUNT.to_u32() { break }
+        let ln64: u64 = ln.to_u64()
+        if pos + LINEAR_SWAP_HDR + ln64 > size { break }
+        let idx: u64 = idx32.to_u64()
+        let payload_off: u64 = pos + LINEAR_SWAP_HDR
+        if ln == 0u32 {
+            r.slot_len[idx] = 0u32
+            r.slot_ver[idx] = 0u8
+            r.slot_off[idx] = 0u64
+            r.in_swap[idx] = 2u8
+        } else {
+            r.slot_off[idx] = payload_off
+            r.slot_len[idx] = ln
+            r.slot_ver[idx] = ver
+            r.in_swap[idx] = 1u8
+        }
+        r.dirty[idx >> 6u64] = 1u8
+        pos = payload_off + ln64
+    }
+    r.swap_size = pos
+    true
 }
 
 /// Loads a bucket from disk on first access. Returns CS_OK on success or an error status.
@@ -237,15 +284,19 @@ priv fn linear_ensure_loaded(mut r: LinearRegion, bucket: u32) -> i32 needs { st
     while slot < LINEAR_SLOTS_PER_BUCKET {
         let ln: u32 = slens[slot]
         let idx: u64 = bi * LINEAR_SLOTS_PER_BUCKET + slot
-        r.in_swap[idx] = 0u8
-        if ln != 0u32 {
-            let ln64: u64 = ln.to_u64()
-            let pool_off: u64 = r.data.len()
-            let src_off: u64 = soffs[slot]
-            r.data.push_bytes(raw_view[src_off..src_off + ln64])
-            r.slot_off[idx] = pool_off
-            r.slot_len[idx] = ln
-            r.slot_ver[idx] = svers[slot]
+        if r.in_swap[idx] == 0u8 {
+            r.slot_len[idx] = 0u32
+            r.slot_ver[idx] = 0u8
+            r.slot_off[idx] = 0u64
+            if ln != 0u32 {
+                let ln64: u64 = ln.to_u64()
+                let pool_off: u64 = r.data.len()
+                let src_off: u64 = soffs[slot]
+                r.data.push_bytes(raw_view[src_off..src_off + ln64])
+                r.slot_off[idx] = pool_off
+                r.slot_len[idx] = ln
+                r.slot_ver[idx] = svers[slot]
+            }
         }
         slot += 1u64
     }
@@ -318,6 +369,13 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
     let enc: std.compress.zstd.Encoder = std.compress.zstd.Encoder.with_options(opts)
     let comp_buf: Vec<u8> = Vec.with_capacity_u8(4096u64)
     let read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let any_dirty: bool = false
+    let dchk: u64 = 0u64
+    while dchk < LINEAR_BUCKETS {
+        if r.dirty[dchk] != 0u8 { any_dirty = true }
+        dchk += 1u64
+    }
+    if !any_dirty { return CS_OK }
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
@@ -454,22 +512,28 @@ priv fn put_linear_locked(
     let bucket: u32 = idx32 >> 6u32
     let rc: i32 = linear_ensure_loaded(mut r, bucket)
     if rc != CS_OK { return rc }
-    if payload_len == 0u64 {
-        r.slot_len[idx] = 0u32
-        r.slot_ver[idx] = 0u8
-        r.in_swap[idx] = 0u8
-        r.dirty[bucket.to_u64()] = 1u8
-        return CS_OK
-    }
+    let ver: u8 = data.read_at(4u64)
     let off: u64 = r.swap_size
-    if !pwrite_raw_full(r.swap_fd, data.byte_add(5u64), payload_len, off) {
+    let hdr: [u8; 16] = [0u8; 16]
+    linear_put_le32(mut hdr, 0u64, LINEAR_SWAP_MAGIC)
+    linear_put_le32(mut hdr, 4u64, idx32)
+    linear_put_le32(mut hdr, 8u64, payload_len.to_u32())
+    hdr[12] = ver
+    let hok: bool = try {
+        pwrite_slice(r.swap_fd, hdr, off)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !hok { return CS_ERR_IO }
+    if payload_len > 0u64 && !pwrite_raw_full(r.swap_fd, data.byte_add(5u64), payload_len, off + LINEAR_SWAP_HDR) {
         return CS_ERR_IO
     }
-    r.swap_size = off + payload_len
-    r.slot_off[idx] = off
+    r.swap_size = off + LINEAR_SWAP_HDR + payload_len
+    r.slot_off[idx] = off + LINEAR_SWAP_HDR
     r.slot_len[idx] = payload_len.to_u32()
-    r.slot_ver[idx] = data.read_at(4u64)
-    r.in_swap[idx] = 1u8
+    r.slot_ver[idx] = ver
+    r.in_swap[idx] = if payload_len == 0u64 { 2u8 } else { 1u8 }
     r.dirty[bucket.to_u64()] = 1u8
     CS_OK
 }
@@ -480,10 +544,24 @@ priv fn clear_linear_locked(mut r: LinearRegion, x: i32, z: i32) -> i32 needs { 
     let bucket: u32 = idx32 >> 6u32
     let rc: i32 = linear_ensure_loaded(mut r, bucket)
     if rc != CS_OK { return rc }
-    if r.slot_len[idx] != 0u32 {
+    if r.slot_len[idx] != 0u32 || r.in_swap[idx] == 1u8 {
+        let off: u64 = r.swap_size
+        let hdr: [u8; 16] = [0u8; 16]
+        linear_put_le32(mut hdr, 0u64, LINEAR_SWAP_MAGIC)
+        linear_put_le32(mut hdr, 4u64, idx32)
+        linear_put_le32(mut hdr, 8u64, 0u32)
+        let hok: bool = try {
+            pwrite_slice(r.swap_fd, hdr, off)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !hok { return CS_ERR_IO }
+        r.swap_size = off + LINEAR_SWAP_HDR
         r.slot_len[idx] = 0u32
         r.slot_ver[idx] = 0u8
-        r.in_swap[idx] = 0u8
+        r.slot_off[idx] = 0u64
+        r.in_swap[idx] = 2u8
         r.dirty[bucket.to_u64()] = 1u8
     }
     CS_OK
