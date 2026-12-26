@@ -1,6 +1,6 @@
 --- a/net/minecraft/util/SimpleBitStorage.java
 +++ b/net/minecraft/util/SimpleBitStorage.java
-@@ -406,57 +_,51 @@
+@@ -406,58 +_,76 @@
          final int bits = this.bits;
          final long mask = (1L << bits) - 1L;
          final int size = this.size;
@@ -55,6 +55,7 @@
 -
 -            return ret;
 -        }
+-    }
 +        // Canvas start - exact-size coordinate lists (two-pass) instead of repeated ShortArrayList.grow
 +        final int slots = 1 << bits;
 +        final int[] counts = new int[slots];
@@ -100,6 +101,31 @@
 +        }
 +        return ret;
 +        // Canvas end - exact-size coordinate lists (two-pass) instead of repeated ShortArrayList.grow
-     }
++    }
++
++    // Canvas start - single-pass block counting without map/ShortArrayList allocations for non-ticking states
++    public final void canvas$countEntriesInto(final int[] counts, final it.unimi.dsi.fastutil.shorts.ShortArrayList[] ticking) {
++        final int valuesPerLong = this.valuesPerLong;
++        final int bits = this.bits;
++        final long mask = (1L << bits) - 1L;
++        final int size = this.size;
++        int index = 0;
++        for (long value : this.data) {
++            int li = 0;
++            do {
++                final int paletteIdx = (int)(value & mask);
++                value >>= bits;
++                ++li;
++                counts[paletteIdx]++;
++                final it.unimi.dsi.fastutil.shorts.ShortArrayList coords = ticking[paletteIdx];
++                if (coords != null) {
++                    coords.add((short)index);
++                }
++                ++index;
++            } while (li < valuesPerLong && index < size);
++        }
++    }
++    // Canvas end - single-pass block counting
      // Paper end - block counting
  
+     public static class InitializationException extends RuntimeException {

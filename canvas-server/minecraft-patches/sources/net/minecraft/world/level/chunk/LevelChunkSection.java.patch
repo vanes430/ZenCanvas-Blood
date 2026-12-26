@@ -31,9 +31,65 @@
  
          return previous;
      }
-@@ -258,6 +_,7 @@
+@@ -209,6 +_,52 @@
+             final int paletteSize = palette.getSize();
+             final net.minecraft.util.BitStorage storage = data.storage();
+ 
++            // Canvas start - single-pass block counting for SimpleBitStorage
++            if (paletteSize > 1 && storage instanceof net.minecraft.util.SimpleBitStorage simple) {
++                final int[] counts = new int[paletteSize];
++                final it.unimi.dsi.fastutil.shorts.ShortArrayList[] tickingCoords =
++                    new it.unimi.dsi.fastutil.shorts.ShortArrayList[paletteSize];
++                for (int id = 0; id < paletteSize; ++id) {
++                    final BlockState state = palette.valueFor(id);
++                    if (!state.isAir() && state.isRandomlyTicking()) {
++                        tickingCoords[id] = new it.unimi.dsi.fastutil.shorts.ShortArrayList(64);
++                    }
++                }
++                simple.canvas$countEntriesInto(counts, tickingCoords);
++                for (int id = 0; id < paletteSize; ++id) {
++                    final int paletteCount = counts[id];
++                    if (paletteCount == 0) {
++                        continue;
++                    }
++                    final BlockState state = palette.valueFor(id);
++                    if (state.isAir()) {
++                        continue;
++                    }
++                    if (ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isSpecialCollidingBlock(state)) {
++                        this.specialCollidingBlocks += (short)paletteCount;
++                    }
++                    this.nonEmptyBlockCount += (short)paletteCount;
++                    if (state.isRandomlyTicking()) {
++                        this.tickingBlockCount += (short)paletteCount;
++                        final it.unimi.dsi.fastutil.shorts.ShortArrayList coordinates = tickingCoords[id];
++                        final short[] raw = coordinates.elements();
++                        final int rawLen = raw.length;
++                        final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.tickingBlocks;
++                        tickingBlocks.setMinCapacity(Math.min((rawLen + tickingBlocks.size()) * 3 / 2, 16 * 16 * 16));
++                        java.util.Objects.checkFromToIndex(0, paletteCount, raw.length);
++                        for (int i = 0; i < paletteCount; ++i) {
++                            tickingBlocks.add(raw[i]);
++                        }
++                    }
++                    final FluidState fluid = state.getFluidState();
++                    if (!fluid.isEmpty()) {
++                        this.fluidCount += (short)paletteCount;
++                        if (fluid.isRandomlyTicking()) {
++                            this.tickingFluidCount += (short)paletteCount;
++                        }
++                    }
++                }
++            } else {
+             final it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<it.unimi.dsi.fastutil.shorts.ShortArrayList> counts;
+             if (paletteSize == 1) {
+                 counts = new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>(1);
+@@ -257,7 +_,10 @@
+                     }
                  }
              }
++            }
++            // Canvas end - single-pass block counting for SimpleBitStorage
          }
 +        this.canvas$updateTickingBlockCount(); // Canvas - optimize random tick
          // Paper end - block counting
