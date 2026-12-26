@@ -37,6 +37,7 @@ typedef struct {
     uint64_t file_size;
     uint8_t *used;        /* bitmap: one byte per sector (0/1) */
     size_t used_cap;      /* sectors */
+    uint8_t header_buf[HEADER]; /* reusable serialized header */
     pthread_mutex_t lock;
 } cs_region;
 
@@ -190,12 +191,10 @@ static uint32_t allocate_sectors(cs_region *r, uint32_t need) {
 }
 
 static int write_header(cs_region *r) {
-    uint8_t *buf = (uint8_t *)malloc(HEADER);
-    if (!buf) return -1;
+    uint8_t *buf = r->header_buf;
     for (int i = 0; i < 1024; i++) be32_write(buf + i * 4, r->offsets[i]);
     for (int i = 0; i < 1024; i++) be32_write(buf + 4096 + i * 4, r->timestamps[i]);
     int rc = write_full_at(r->fd, buf, HEADER, 0);
-    free(buf);
     if (rc == 0 && r->file_size < HEADER) r->file_size = HEADER;
     return rc;
 }
@@ -232,8 +231,8 @@ uint64_t cs_region_open(const char *path, const char *folder, int sync, int vers
     if (fstat(r->fd, &st) != 0) goto fail;
     r->file_size = (uint64_t)st.st_size;
 
-    uint8_t header[HEADER];
-    memset(header, 0, sizeof(header));
+    uint8_t *header = r->header_buf;
+    memset(header, 0, HEADER);
     ssize_t got = read_full_at(r->fd, header, HEADER, 0);
     if (got < 0) got = 0;
     for (int i = 0; i < 1024; i++) r->offsets[i] = be32_read(header + i * 4);
@@ -297,35 +296,20 @@ static int read_chunk_locked(cs_region *r, int32_t x, int32_t z,
     }
     if (count == 0 || count > 1024) return CS_ERR_CORRUPT;
 
-    size_t sectors_bytes = (size_t)count * SECTOR;
-    uint8_t *tmp = (uint8_t *)malloc(sectors_bytes);
-    if (!tmp) return CS_ERR_INTERNAL;
-    ssize_t got = read_full_at(r->fd, tmp, sectors_bytes, (off_t)sector * SECTOR);
-    if (got < 5) {
-        free(tmp);
-        return CS_ERR_CORRUPT;
-    }
-    uint32_t length = be32_read(tmp);
-    uint8_t version = tmp[4];
-    if (length == 0) {
-        free(tmp);
-        return CS_ERR_NOT_FOUND;
-    }
+    uint8_t hdr[5];
+    if (read_full_at(r->fd, hdr, 5, (off_t)sector * SECTOR) != 5) return CS_ERR_CORRUPT;
+    uint32_t length = be32_read(hdr);
+    uint8_t version = hdr[4];
+    if (length == 0) return CS_ERR_NOT_FOUND;
+
     if (version & 0x80u) {
         uint8_t ev = (uint8_t)(version & 0x7Fu);
-        if (!valid_compression_id(ev) && ev != 127) {
-            free(tmp);
-            return CS_ERR_CORRUPT;
-        }
+        if (!valid_compression_id(ev) && ev != 127) return CS_ERR_CORRUPT;
         char *ext = join_external(r, x, z);
-        if (!ext) {
-            free(tmp);
-            return CS_ERR_INTERNAL;
-        }
+        if (!ext) return CS_ERR_INTERNAL;
         uint64_t esize = 0;
         if (file_size_of(ext, &esize) != 0) {
             free(ext);
-            free(tmp);
             return CS_ERR_NOT_FOUND;
         }
         if (out_len) *out_len = (size_t)esize;
@@ -333,39 +317,30 @@ static int read_chunk_locked(cs_region *r, int32_t x, int32_t z,
         if (out_external) *out_external = 1;
         if (out == NULL || out_cap < esize) {
             free(ext);
-            free(tmp);
             return CS_ERR_TOO_LARGE;
         }
         int fd = open(ext, O_RDONLY);
         free(ext);
-        if (fd < 0) {
-            free(tmp);
-            return CS_ERR_IO;
-        }
+        if (fd < 0) return CS_ERR_IO;
         ssize_t n = read_full_at(fd, out, (size_t)esize, 0);
         close(fd);
-        free(tmp);
         return (n == (ssize_t)esize) ? CS_OK : CS_ERR_IO;
     }
 
-    if (!valid_compression_id(version) && version != 127) {
-        free(tmp);
-        return CS_ERR_CORRUPT;
-    }
+    if (!valid_compression_id(version) && version != 127) return CS_ERR_CORRUPT;
     int64_t stream_len = (int64_t)length - 1;
-    if (stream_len < 0 || (size_t)stream_len > sectors_bytes - 5) {
-        free(tmp);
-        return CS_ERR_CORRUPT;
-    }
+    size_t sectors_bytes = (size_t)count * SECTOR;
+    if (stream_len < 0 || (size_t)stream_len > sectors_bytes - 5) return CS_ERR_CORRUPT;
     if (out_len) *out_len = (size_t)stream_len;
     if (out_version) *out_version = version;
     if (out_external) *out_external = 0;
-    if (out == NULL || out_cap < (size_t)stream_len) {
-        free(tmp);
-        return CS_ERR_TOO_LARGE;
+    if (out == NULL || out_cap < (size_t)stream_len) return CS_ERR_TOO_LARGE;
+    if (stream_len > 0) {
+        /* read the payload directly into the caller buffer: no staging malloc/copy */
+        if (read_full_at(r->fd, out, (size_t)stream_len, (off_t)sector * SECTOR + 5) != (ssize_t)stream_len) {
+            return CS_ERR_IO;
+        }
     }
-    if (stream_len > 0) memcpy(out, tmp + 5, (size_t)stream_len);
-    free(tmp);
     return CS_OK;
 }
 

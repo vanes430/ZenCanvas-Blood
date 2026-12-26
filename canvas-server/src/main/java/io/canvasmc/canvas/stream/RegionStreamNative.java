@@ -57,6 +57,7 @@ public final class RegionStreamNative {
         final MemorySegment length = this.arena.allocate(ValueLayout.JAVA_LONG);
         final MemorySegment version = this.arena.allocate(ValueLayout.JAVA_BYTE);
         final MemorySegment external = this.arena.allocate(ValueLayout.JAVA_INT);
+        byte[] data = new byte[128 * 1024];
     }
 
     static {
@@ -95,7 +96,8 @@ public final class RegionStreamNative {
                                     ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
                                     ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
-                                )
+                                ),
+                                Linker.Option.critical(true)
                             );
                             put = LINKER.downcallHandle(
                                 find(lookup, "cs_region_put"),
@@ -103,7 +105,8 @@ public final class RegionStreamNative {
                                     ValueLayout.JAVA_INT,
                                     ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
                                     ValueLayout.ADDRESS, ValueLayout.JAVA_LONG
-                                )
+                                ),
+                                Linker.Option.critical(true)
                             );
                             clear = LINKER.downcallHandle(
                                 find(lookup, "cs_region_clear"),
@@ -197,65 +200,61 @@ public final class RegionStreamNative {
 
     public static ChunkData read(final long handle, final int chunkX, final int chunkZ) throws IOException {
         Scratch s = SCRATCH.get();
-        s.length.set(ValueLayout.JAVA_LONG, 0L, 0L);
-        int status;
-        try {
-            status = (int) GET.invokeExact(handle, chunkX, chunkZ, MemorySegment.NULL, 0L, s.length, s.version, s.external);
-        } catch (Throwable t) {
-            throw new IOException("cs_region_get failed", t);
-        }
-        if (status == ERR_NOT_FOUND) {
-            return null;
-        }
-        if (status != ERR_TOO_LARGE && status != OK) {
-            return null;
-        }
-        long needed = s.length.get(ValueLayout.JAVA_LONG, 0L);
-        if (needed <= 0 || needed > Integer.MAX_VALUE) {
-            return null;
-        }
-        byte[] payload = new byte[(int) needed];
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment out = arena.allocate(needed);
-            int status2;
+        while (true) {
+            byte[] buf = s.data;
+            s.length.set(ValueLayout.JAVA_LONG, 0L, 0L);
+            int status;
             try {
-                status2 = (int) GET.invokeExact(handle, chunkX, chunkZ, out, needed, s.length, s.version, s.external);
+                status = (int) GET.invokeExact(handle, chunkX, chunkZ, MemorySegment.ofArray(buf), (long) buf.length, s.length, s.version, s.external);
             } catch (Throwable t) {
                 throw new IOException("cs_region_get failed", t);
             }
-            if (status2 != OK) {
-                if (status2 == ERR_NOT_FOUND) {
+            if (status == ERR_NOT_FOUND || status == ERR_CORRUPT) {
+                return null;
+            }
+            if (status == OK) {
+                long actual = s.length.get(ValueLayout.JAVA_LONG, 0L);
+                if (actual < 0 || actual > buf.length) {
+                    throw new IOException("native region read returned invalid size " + actual);
+                }
+                int version = s.version.get(ValueLayout.JAVA_BYTE, 0L) & 0xFF;
+                boolean external = s.external.get(ValueLayout.JAVA_INT, 0L) != 0;
+                byte[] payload = actual == buf.length ? buf : java.util.Arrays.copyOf(buf, (int) actual);
+                return new ChunkData(payload, version, external);
+            }
+            if (status == ERR_TOO_LARGE) {
+                long needed = s.length.get(ValueLayout.JAVA_LONG, 0L);
+                if (needed <= 0 || needed > Integer.MAX_VALUE) {
                     return null;
                 }
-                throw new IOException("native region read failed (" + status2 + ")");
+                if (s.data.length < needed) {
+                    long grown = Math.max(needed, Math.min(Integer.MAX_VALUE, (long) s.data.length * 2));
+                    s.data = new byte[(int) grown];
+                }
+                continue;
             }
-            long actual = s.length.get(ValueLayout.JAVA_LONG, 0L);
-            if (actual < 0 || actual > needed) {
-                throw new IOException("native region read returned invalid size " + actual);
-            }
-            MemorySegment.copy(out, ValueLayout.JAVA_BYTE, 0L, payload, 0, (int) actual);
-            int version = s.version.get(ValueLayout.JAVA_BYTE, 0L) & 0xFF;
-            boolean external = s.external.get(ValueLayout.JAVA_INT, 0L) != 0;
-            if (actual != needed) {
-                payload = java.util.Arrays.copyOf(payload, (int) actual);
-            }
-            return new ChunkData(payload, version, external);
+            throw new IOException("native region read failed (" + status + ")");
         }
     }
 
     public static void write(final long handle, final int chunkX, final int chunkZ, final byte[] data) throws IOException {
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment seg = arena.allocate(data.length);
-            MemorySegment.copy(data, 0, seg, ValueLayout.JAVA_BYTE, 0L, data.length);
-            int status;
-            try {
-                status = (int) PUT.invokeExact(handle, chunkX, chunkZ, seg, (long) data.length);
-            } catch (Throwable t) {
-                throw new IOException("cs_region_put failed", t);
-            }
-            if (status != OK) {
-                throw new IOException("native region write failed (" + status + ")");
-            }
+        write(handle, chunkX, chunkZ, data, 0, data.length);
+    }
+
+    public static void write(final long handle, final int chunkX, final int chunkZ,
+                             final byte[] data, final int offset, final int length) throws IOException {
+        MemorySegment seg = MemorySegment.ofArray(data);
+        if (offset != 0 || length != data.length) {
+            seg = seg.asSlice(offset, length);
+        }
+        int status;
+        try {
+            status = (int) PUT.invokeExact(handle, chunkX, chunkZ, seg, (long) length);
+        } catch (Throwable t) {
+            throw new IOException("cs_region_put failed", t);
+        }
+        if (status != OK) {
+            throw new IOException("native region write failed (" + status + ")");
         }
     }
 

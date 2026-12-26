@@ -22,6 +22,10 @@ public final class NativeZlib {
     private static final int DEFLATE_LEVEL = clampLevel(Integer.getInteger("canvas.stream.deflateLevel", 6));
     private static final ThreadLocal<MemorySegment> OUT_LENGTH =
         ThreadLocal.withInitial(() -> MemorySegment.ofArray(new long[1]));
+    private static final ThreadLocal<byte[]> DEFLATE_SCRATCH =
+        ThreadLocal.withInitial(() -> new byte[64 * 1024]);
+    private static final ThreadLocal<byte[]> INFLATE_INPUT_SCRATCH =
+        ThreadLocal.withInitial(() -> new byte[128 * 1024]);
 
     // Mirrors canvas_stream_abi.h.
     private static final int CS_OK = 0;
@@ -76,7 +80,45 @@ public final class NativeZlib {
         return written == out.length ? out : Arrays.copyOf(out, (int) written);
     }
 
+    /** Compresses buf[off..off+len) and writes the zlib stream to out using a thread-local scratch buffer. */
+    public static void deflateWrite(final OutputStream out, final byte[] buf, final int off, final int len, final int level) throws IOException {
+        if (!isEnabled()) {
+            throw new IOException("native zlib is not enabled");
+        }
+        int checkedLevel = clampLevel(level);
+        long bound = StreamNative.bound(len);
+        if (bound <= 0 || bound > Integer.MAX_VALUE) {
+            throw new IOException("invalid native deflate bound: " + bound);
+        }
+        byte[] scratch = DEFLATE_SCRATCH.get();
+        if (scratch.length < (int) bound) {
+            scratch = new byte[(int) bound];
+            DEFLATE_SCRATCH.set(scratch);
+        }
+        MemorySegment inSegment = MemorySegment.ofArray(buf);
+        if (off != 0 || len != buf.length) {
+            inSegment = inSegment.asSlice(off, len);
+        }
+        MemorySegment outSegment = MemorySegment.ofArray(scratch);
+        MemorySegment lengthSegment = OUT_LENGTH.get();
+        lengthSegment.set(ValueLayout.JAVA_LONG, 0, 0L);
+        int status = StreamNative.deflate(checkedLevel, inSegment, len, outSegment, scratch.length, lengthSegment);
+        if (status != CS_OK) {
+            throw new IOException("native zlib deflate failed (" + statusName(status) + ")");
+        }
+        long written = lengthSegment.get(ValueLayout.JAVA_LONG, 0);
+        if (written < 0 || written > scratch.length) {
+            throw new IOException("native zlib deflate returned invalid length " + written);
+        }
+        out.write(scratch, 0, (int) written);
+    }
+
     public static byte[] inflate(byte[] input, int limit) throws IOException {
+        return inflate(input, 0, input.length, limit);
+    }
+
+    public static byte[] inflate(byte[] input, int off, int len, int limit) throws IOException {
+
         if (!isEnabled()) {
             throw new IOException("native zlib is not enabled");
         }
@@ -84,14 +126,15 @@ public final class NativeZlib {
             throw new IllegalArgumentException("negative inflate limit");
         }
         // Start with a sensible guess and double on TOO_LARGE until the limit is reached.
-        int capacity = Math.min(limit, Math.max(256, input.length * 8 + 4096));
+        int capacity = Math.min(limit, Math.max(256, len * 8 + 4096));
+        MemorySegment baseIn = MemorySegment.ofArray(input);
+        MemorySegment inSegment = (off == 0 && len == input.length) ? baseIn : baseIn.asSlice(off, len);
         while (true) {
             byte[] out = new byte[capacity];
-            MemorySegment inSegment = MemorySegment.ofArray(input);
             MemorySegment outSegment = MemorySegment.ofArray(out);
             MemorySegment lengthSegment = OUT_LENGTH.get();
             lengthSegment.set(ValueLayout.JAVA_LONG, 0, 0L);
-            int status = StreamNative.inflate(inSegment, input.length, outSegment, out.length, lengthSegment, limit);
+            int status = StreamNative.inflate(inSegment, len, outSegment, out.length, lengthSegment, limit);
             if (status == CS_OK) {
                 long produced = lengthSegment.get(ValueLayout.JAVA_LONG, 0);
                 if (produced < 0 || produced > out.length) {
@@ -149,7 +192,8 @@ public final class NativeZlib {
     private static final class NativeDeflaterOutputStream extends OutputStream {
         private final OutputStream out;
         private final int level;
-        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        private byte[] buffer = new byte[8192];
+        private int count;
         private boolean closed;
 
         private NativeDeflaterOutputStream(OutputStream out, int level) {
@@ -157,12 +201,21 @@ public final class NativeZlib {
             this.level = level;
         }
 
+        private void ensureCapacity(final int extra) {
+            int needed = this.count + extra;
+            if (needed > this.buffer.length) {
+                long grown = Math.max((long) needed, (long) this.buffer.length * 2);
+                this.buffer = java.util.Arrays.copyOf(this.buffer, (int) Math.min(Integer.MAX_VALUE, grown));
+            }
+        }
+
         @Override
         public void write(int b) throws IOException {
             if (this.closed) {
                 throw new IOException("Stream closed");
             }
-            this.buffer.write(b);
+            this.ensureCapacity(1);
+            this.buffer[this.count++] = (byte) b;
         }
 
         @Override
@@ -170,7 +223,9 @@ public final class NativeZlib {
             if (this.closed) {
                 throw new IOException("Stream closed");
             }
-            this.buffer.write(b, off, len);
+            this.ensureCapacity(len);
+            System.arraycopy(b, off, this.buffer, this.count, len);
+            this.count += len;
         }
 
         @Override
@@ -185,8 +240,7 @@ public final class NativeZlib {
             }
             this.closed = true;
             try {
-                byte[] compressed = NativeZlib.deflate(this.buffer.toByteArray(), this.level);
-                this.out.write(compressed);
+                NativeZlib.deflateWrite(this.out, this.buffer, 0, this.count, this.level);
             } finally {
                 this.out.close();
             }
@@ -211,11 +265,22 @@ public final class NativeZlib {
             if (this.closed) {
                 throw new IOException("Stream closed");
             }
-            byte[] compressed;
+            byte[] scratch = INFLATE_INPUT_SCRATCH.get();
+            int total = 0;
             try (InputStream in = this.source) {
-                compressed = in.readAllBytes();
+                while (true) {
+                    if (total == scratch.length) {
+                        scratch = java.util.Arrays.copyOf(scratch, scratch.length * 2);
+                        INFLATE_INPUT_SCRATCH.set(scratch);
+                    }
+                    int n = in.read(scratch, total, scratch.length - total);
+                    if (n < 0) {
+                        break;
+                    }
+                    total += n;
+                }
             }
-            this.decoded = new ByteArrayInputStream(NativeZlib.inflate(compressed, this.limit));
+            this.decoded = new ByteArrayInputStream(NativeZlib.inflate(scratch, 0, total, this.limit));
         }
 
         @Override

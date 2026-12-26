@@ -100,16 +100,22 @@
          int offsetIndex = getOffsetIndex(pos);
          int offset = this.offsets.get(offsetIndex);
          if (offset != 0) {
-@@ -790,6 +_,15 @@
+@@ -790,6 +_,21 @@
      }
  
      public synchronized void write(final ChunkPos pos, final ByteBuffer data) throws IOException {
 +        // Canvas start - native region streaming
 +        if (this.canvas$nativeHandle != 0L) {
-+            final ByteBuffer dup = data.duplicate();
-+            final byte[] bytes = new byte[dup.remaining()];
-+            dup.get(bytes);
-+            io.canvasmc.canvas.stream.RegionStreamNative.write(this.canvas$nativeHandle, pos.x(), pos.z(), bytes);
++            if (data.hasArray()) {
++                final int offset = data.arrayOffset() + data.position();
++                final int length = data.remaining();
++                io.canvasmc.canvas.stream.RegionStreamNative.write(this.canvas$nativeHandle, pos.x(), pos.z(), data.array(), offset, length);
++            } else {
++                final ByteBuffer dup = data.duplicate();
++                final byte[] bytes = new byte[dup.remaining()];
++                dup.get(bytes);
++                io.canvasmc.canvas.stream.RegionStreamNative.write(this.canvas$nativeHandle, pos.x(), pos.z(), bytes);
++            }
 +            return;
 +        }
 +        // Canvas end - native region streaming
