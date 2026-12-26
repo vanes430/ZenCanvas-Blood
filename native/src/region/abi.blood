@@ -155,7 +155,7 @@ pub fn c_region_open_linear(
         },
         .None => return 0u64,
     }
-    provide { std.os.Libc, std.os.FdAtSys, RegionSys } {
+    provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys } {
         let reg: LinearRegion = match open_linear(move p, move f, sync != 0i32, version_id) {
             .Some(v) => v,
             .None => return 0u64,
@@ -174,7 +174,7 @@ pub fn c_region_open_linear(
 pub fn c_region_close(handle: u64) -> i32 {
     if handle == 0u64 { return CS_ERR_INVALID_ARG }
     if (handle & LINEAR_HANDLE_TAG) != 0u64 {
-        provide { std.os.Libc, RegionSys, std.sys.Clock.Live } {
+        provide { std.Unsafe, std.os.Libc, RegionSys, std.sys.Clock.Live } {
             match claim_linear(handle) {
                 .Ok(h) => {
                     let LinearHeld { lease, state } = move h
@@ -367,7 +367,7 @@ pub fn c_region_exists(handle: u64, x: i32, z: i32) -> i32 {
 
 @export("cs_region_flush")
 pub fn c_region_flush(handle: u64) -> i32 {
-    provide { std.os.Libc, RegionSys, std.sys.Clock.Live } {
+    provide { std.Unsafe, std.os.Libc, RegionSys, std.sys.Clock.Live } {
         if (handle & LINEAR_HANDLE_TAG) != 0u64 {
             match claim_linear(handle) {
                 .Ok(h) => {

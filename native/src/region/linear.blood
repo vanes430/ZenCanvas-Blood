@@ -193,8 +193,10 @@ priv fn linear_ensure_loaded(mut r: LinearRegion, bucket: u32) -> i32 needs { st
     }
     if got != comp_len { return CS_ERR_CORRUPT }
 
-    let raw: Vec<u8> = try {
-        std.compress.zstd.decompress(comp.view_of(), raw_len)?
+    let dscratch: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    let raw: Vec<u8> = Vec.with_capacity_u8(raw_len)
+    let written: u64 = try {
+        std.compress.zstd.decompress_with_scratch_into(comp.view_of(), raw_len, mut dscratch, mut raw)?
     } catch {
         std.compress.zstd.Error.BadMagic => return CS_ERR_CORRUPT,
         std.compress.zstd.Error.Corrupt => return CS_ERR_CORRUPT,
@@ -205,7 +207,7 @@ priv fn linear_ensure_loaded(mut r: LinearRegion, bucket: u32) -> i32 needs { st
         std.compress.zstd.Error.ChecksumMismatch => return CS_ERR_CORRUPT,
         std.compress.zstd.Error.Truncated => return CS_ERR_CORRUPT,
     }
-    if raw.len() != raw_len { return CS_ERR_CORRUPT }
+    if written != raw_len || raw.len() != raw_len { return CS_ERR_CORRUPT }
     let raw_view: [u8] = raw.view_of()
 
     // First pass validates the bucket structure without mutating region state.
@@ -251,71 +253,88 @@ priv fn linear_ensure_loaded(mut r: LinearRegion, bucket: u32) -> i32 needs { st
     CS_OK
 }
 
-/// Serializes one bucket's live slots into its raw (uncompressed) byte layout.
-/// Swapped slots are read directly from the swap file into the raw buffer.
-priv fn linear_serialize_bucket(mut r: LinearRegion, bucket: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
-    let total: u64 = 0u64
+/// Streams one dirty bucket through the reusable Zstd encoder into r.comp_buf.
+/// Each slot header + payload is pushed directly (swap payloads via r.read_buf), so no full
+/// uncompressed bucket buffer is allocated.
+priv fn linear_encode_bucket(mut r: LinearRegion, bucket: u64, mut enc: std.compress.zstd.Encoder, mut comp_buf: Vec<u8>, mut read_buf: std.bytes.Bytes) -> i32 needs { std.Unsafe, std.os.Libc, RegionSys } {
+    comp_buf.clear()
+    std.compress.zstd.Encoder.reset(mut enc)
+    let raw_len: u64 = 0u64
     let s: u64 = 0u64
     while s < LINEAR_SLOTS_PER_BUCKET {
         let idx: u64 = bucket * LINEAR_SLOTS_PER_BUCKET + s
-        total += 8u64 + r.slot_len[idx].to_u64()
-        s += 1u64
-    }
-    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
-    s = 0u64
-    while s < LINEAR_SLOTS_PER_BUCKET {
-        let idx: u64 = bucket * LINEAR_SLOTS_PER_BUCKET + s
         let ln: u32 = r.slot_len[idx]
-        raw.push_u32_le(ln)
+        let hdr: [u8; 8] = [0u8; 8]
+        hdr[0] = (ln & 0xFFu32).to_u8()
+        hdr[1] = ((ln >> 8u32) & 0xFFu32).to_u8()
+        hdr[2] = ((ln >> 16u32) & 0xFFu32).to_u8()
+        hdr[3] = ((ln >> 24u32) & 0xFFu32).to_u8()
         if ln != 0u32 {
-            raw.push_byte(r.slot_ver[idx])
-        } else {
-            raw.push_byte(0u8)
+            hdr[4] = r.slot_ver[idx]
         }
-        raw.push_byte(0u8)
-        raw.push_byte(0u8)
-        raw.push_byte(0u8)
+        std.compress.zstd.Encoder.push(mut enc, hdr, mut comp_buf)
+        raw_len += 8u64
         if ln != 0u32 {
             let ln64: u64 = ln.to_u64()
             let off: u64 = r.slot_off[idx]
+            raw_len += ln64
             if r.in_swap[idx] != 0u8 {
-                let start: u64 = raw.len()
-                raw.resize(start + ln64, 0u8)
-                let dst: [u8] = raw.slice_mut(start, start + ln64)
+                read_buf.clear()
+                read_buf.resize(ln64, 0u8)
+                let dst: [u8] = read_buf.slice_mut(0u64, ln64)
                 let got: u64 = try {
                     pread_slice(r.swap_fd, mut dst, off)?
                 } catch {
-                    std.os.Errno { .. } => return .None,
+                    std.os.Errno { .. } => return CS_ERR_IO,
                 }
-                if got != ln64 { return .None }
+                if got != ln64 { return CS_ERR_IO }
+                std.compress.zstd.Encoder.push(mut enc, read_buf.view_of(), mut comp_buf)
             } else {
-                if off > r.data.len() || ln64 > r.data.len() - off { return .None }
-                raw.push_bytes(r.data.view_of()[off..off + ln64])
+                if off > r.data.len() || ln64 > r.data.len() - off { return CS_ERR_CORRUPT }
+                std.compress.zstd.Encoder.push(mut enc, r.data.view_of()[off..off + ln64], mut comp_buf)
             }
         }
         s += 1u64
     }
-    .Some(move raw)
+    let rc: i32 = try {
+        std.compress.zstd.Encoder.finish_reuse(mut enc, mut comp_buf)?
+        CS_OK
+    } catch {
+        std.compress.zstd.EncodeError.ContentSizeMismatch => CS_ERR_IO,
+    }
+    if rc != CS_OK { return rc }
+    if comp_buf.len() != 0u64 && raw_len > 0xFFFF_FFFFu64 { return CS_ERR_IO }
+    CS_OK
 }
 
-/// Flushes every dirty bucket (append blob, then rewrite its header entry) and fsyncs.
-priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.os.Libc, RegionSys } {
+/// Flushes every dirty bucket (append streamed Zstd blob, then rewrite its header entry) and fsyncs.
+priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.os.Libc, RegionSys } {
+    // One reusable high-window encoder + buffers per flush call (not per open region handle).
+    let opts: std.compress.zstd.EncodeOptions = std.compress.zstd.EncodeOptions {
+        window_log: 22u64,
+        checksum: true,
+        content_size: .None,
+    }
+    let enc: std.compress.zstd.Encoder = std.compress.zstd.Encoder.with_options(opts)
+    let comp_buf: Vec<u8> = Vec.with_capacity_u8(4096u64)
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
-            let raw_opt: Option<std.bytes.Bytes> = linear_serialize_bucket(mut r, b)
-            let raw: std.bytes.Bytes = match raw_opt {
-                .Some(v) => v,
-                .None => return CS_ERR_IO,
+            let raw_len: u64 = 64u64 * 8u64
+            let s: u64 = 0u64
+            while s < LINEAR_SLOTS_PER_BUCKET {
+                raw_len += r.slot_len[b * LINEAR_SLOTS_PER_BUCKET + s].to_u64()
+                s += 1u64
             }
-            let raw_len: u64 = raw.len()
-            if raw_len > 0xFFFF_FFFFu64 { return CS_ERR_IO }
-            let comp: Vec<u8> = std.compress.zstd.compress(raw.view_of())
-            let comp_len: u64 = comp.len()
-            if comp_len == 0u64 || comp_len > 0xFFFF_FFFFu64 { return CS_ERR_IO }
+            let erc: i32 = linear_encode_bucket(mut r, b, mut enc, mut comp_buf, mut read_buf)
+            if erc != CS_OK { return erc }
+            let comp_view: [u8] = comp_buf.view_of()
+            let comp_len: u64 = comp_view.len()
+            if comp_len == 0u64 || comp_len > 0xFFFF_FFFFu64 || raw_len > 0xFFFF_FFFFu64 { return CS_ERR_IO }
             let off: u64 = r.file_size
             let blob_ok: bool = try {
-                pwrite_slice(r.fd, comp.view_of(), off)?
+                pwrite_slice(r.fd, comp_view, off)?
                 true
             } catch {
                 std.os.Errno { .. } => false,
@@ -397,7 +416,7 @@ priv fn linear_compact_locked(mut r: LinearRegion) -> bool needs { std.os.Libc, 
 
 /// Flushes, compacts dead bucket blobs if needed, fsyncs and closes the file.
 /// Does not retire the hot box (the caller does).
-priv fn close_linear(mut r: LinearRegion) -> i32 needs { std.os.Libc, RegionSys } {
+priv fn close_linear(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.os.Libc, RegionSys } {
     let rc: i32 = linear_flush_locked(mut r)
     let live: u64 = LINEAR_HEADER_BYTES
     let b: u64 = 0u64
