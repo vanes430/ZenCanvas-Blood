@@ -1,7 +1,6 @@
 /*
- * canvas_stream_abi.h — minimal C ABI for ZenCanvas-Calx's native stream layer:
- *   - zlib-wrapped deflate codec (RegionFileVersion id 2 / libdeflate-derived)
- *   - native Anvil region streaming (.mca + external .mcc)
+ * canvas_stream_abi.h — minimal C ABI for ZenCanvas-Blood's native stream layer:
+ *   - Blood-native B_LINEAR region streaming (hardcoded, .b_linear + .swp journal)
  *   - MC 26.1.2 double-precision noise & density-slice tape evaluator
  *
  * Java calls these symbols through Panama FFM (java.lang.foreign).
@@ -38,61 +37,33 @@ enum cs_status {
     CS_ERR_NOT_FOUND   = -9
 };
 
-/* ---- zlib codec ---- */
-CS_EXPORT uint32_t cs_abi_version(void);
-
-/* Worst-case compressed size for n input bytes, as cx_deflate_bound(n, zlib). */
-CS_EXPORT size_t cs_zlib_bound(size_t n);
-
-/*
- * Deflates in[0..in_len) into out[0..out_cap) as zlib at level 0..9.
- * On CS_OK, *out_len is the number of bytes written.  Returns CS_ERR_TOO_LARGE when
- * out_cap is smaller than cs_zlib_bound(in_len), CS_ERR_INVALID_ARG for a bad level or
- * input >= 4 GiB.
- */
-CS_EXPORT int cs_zlib_deflate(int level,
-                              const uint8_t *in, size_t in_len,
-                              uint8_t *out, size_t out_cap, size_t *out_len);
-
-/*
- * Inflates one zlib stream from in[0..in_len) into out[0..out_cap), producing at most
- * `limit` bytes.  Bytes past the end of the stream are ignored, as Java's Inflater does.
- * On CS_OK, *out_len is the number of bytes produced.
- * Returns CS_ERR_TOO_LARGE if the stream is not finished within min(out_cap, limit) bytes,
- * CS_ERR_CORRUPT / CS_ERR_TRUNCATED / CS_ERR_CHECKSUM / CS_ERR_DICTIONARY for stream errors.
- */
-CS_EXPORT int cs_zlib_inflate(const uint8_t *in, size_t in_len,
-                              uint8_t *out, size_t out_cap, size_t *out_len,
-                              size_t limit);
-
-/* ---- Native region streaming (Anvil .mca + external .mcc) ---- */
+/* ---- Native B_LINEAR region streaming ---- */
 #define CS_REGION_ABI_VERSION 1u
 
 CS_EXPORT uint32_t cs_region_abi_version(void);
 
-/* Returns an opaque handle, or 0 on failure. folder is the region directory. */
-CS_EXPORT uint64_t cs_region_open(const char *path, const char *folder, int sync, int version_id);
 /*
- * Opens/creates an opt-in Blood-native B_LINEAR single-file region (<path>, usually
+ * Opens/creates the Blood-native B_LINEAR single-file region (<path>, usually
  * r.X.Z.b_linear). Returns a bit-63-tagged opaque handle (0 on failure). Writes are
- * buffered in memory until cs_region_flush / cs_region_close. The handle works with
- * cs_region_close/get/put/clear/has/exists/flush; cs_region_file_exists is unchanged.
+ * staged in the .swp journal and compressed into buckets on flush/close. The handle
+ * works with cs_region_close/get/put/clear/has/exists/flush; cs_region_file_exists
+ * stats a path without opening it.
  */
 CS_EXPORT uint64_t cs_region_open_linear(const char *path, const char *folder, int sync, int version_id);
 CS_EXPORT int cs_region_close(uint64_t handle);
 
 /*
- * Reads a chunk record. out receives the compressed payload (without the 5-byte
- * region header); out_version receives the compression id; out_external is 1 when
- * the payload came from the sibling .mcc file. Call with out == NULL / out_cap == 0
- * (or a small buffer) to learn the required size: CS_ERR_TOO_LARGE with *out_len set.
+ * Reads a chunk record. out receives the raw NBT payload; out_version receives the
+ * compression id (always 3/none for B_LINEAR records); out_external is always 0.
+ * Call with out == NULL / out_cap == 0 (or a small buffer) to learn the required
+ * size: CS_ERR_TOO_LARGE with *out_len set.
  * Returns CS_ERR_NOT_FOUND when the chunk is absent or empty.
  */
 CS_EXPORT int cs_region_get(uint64_t handle, int32_t x, int32_t z,
                             uint8_t *out, size_t out_cap, size_t *out_len,
                             uint8_t *out_version, int *out_external);
 
-/* Writes a full 5-byte+payload record; handles sector allocation, header, .mcc. */
+/* Writes a full 5-byte+payload record into the B_LINEAR journal/bucket state. */
 CS_EXPORT int cs_region_put(uint64_t handle, int32_t x, int32_t z,
                             const uint8_t *data, size_t len);
 

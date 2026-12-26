@@ -1,21 +1,6 @@
 --- a/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
 +++ b/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
-@@ -28,13 +_,21 @@
-     );
-     public static final RegionFileVersion VERSION_DEFLATE = register(
-         new RegionFileVersion(
--            2, "deflate", in -> new FastBufferedInputStream(new InflaterInputStream(in)), out -> new BufferedOutputStream(new DeflaterOutputStream(out))
-+            2,
-+            "deflate",
-+            // Canvas - native zlib fast path
-+            in -> io.canvasmc.canvas.stream.NativeZlib.isEnabled()
-+                ? io.canvasmc.canvas.stream.NativeZlib.inputStream(in)
-+                : new FastBufferedInputStream(new InflaterInputStream(in)),
-+            out -> io.canvasmc.canvas.stream.NativeZlib.isEnabled()
-+                ? io.canvasmc.canvas.stream.NativeZlib.outputStream(out)
-+                : new BufferedOutputStream(new DeflaterOutputStream(out))
-         )
-     );
+@@ -34,7 +_,7 @@
      public static final RegionFileVersion VERSION_NONE = register(new RegionFileVersion(3, "none", FastBufferedInputStream::new, BufferedOutputStream::new));
      public static final RegionFileVersion VERSION_LZ4 = register(
          new RegionFileVersion(
@@ -28,7 +13,7 @@
          RegionFileVersion version = VERSIONS_BY_NAME.get(optionName);
          if (version != null) {
              selected = version;
-+            LOGGER.info("Region-file-compression: {} (native zlib: {}, native region: {}, native noise: {})", optionName, io.canvasmc.canvas.stream.NativeZlib.status(), io.canvasmc.canvas.stream.RegionStreamNative.status(), io.canvasmc.canvas.stream.NoiseNative.statusDescription()); // Canvas - native zlib + region streaming + noise
++            LOGGER.info("Region-file-compression: {} (blood native region: {}, native noise: {})", optionName, io.canvasmc.canvas.stream.RegionStreamNative.status(), io.canvasmc.canvas.stream.NoiseNative.statusDescription()); // Canvas Blood - B_LINEAR region + noise
          } else {
              LOGGER.error(
                  "Invalid `region-file-compression` value `{}` in server.properties. Please use one of: {}",

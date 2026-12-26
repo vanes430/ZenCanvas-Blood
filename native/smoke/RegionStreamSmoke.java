@@ -4,7 +4,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Random;
 
-/** CI smoke test for the native Anvil region streaming engine. */
+/** CI smoke test for the native Blood B_LINEAR region engine. */
 public final class RegionStreamSmoke {
     public static void main(String[] args) throws Exception {
         if (!RegionStreamNative.isEnabled()) {

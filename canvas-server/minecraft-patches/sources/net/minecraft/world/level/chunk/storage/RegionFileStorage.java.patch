@@ -16,7 +16,7 @@
          final Path regionPath = this.folder.resolve(getRegionFileName(chunkX, chunkZ));
  
 -        if (!java.nio.file.Files.exists(regionPath)) {
-+        // Canvas start - native region streaming: never stat .mca from Java when native is enabled
++        // Canvas Blood - B_LINEAR region files are always addressed by the Blood backend
 +        final boolean regionExists = io.canvasmc.canvas.stream.RegionStreamNative.isEnabled()
 +            ? io.canvasmc.canvas.stream.RegionStreamNative.fileExists(regionPath)
 +            : java.nio.file.Files.exists(regionPath);

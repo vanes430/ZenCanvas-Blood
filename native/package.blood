@@ -1,5 +1,5 @@
 /// ZenCanvas-Blood native stream layer, written in Blood:
-/// zlib codec, Anvil region streaming (.mca/.mcc), and MC 26.1.2 noise/tape eval.
+/// B_LINEAR region streaming and MC 26.1.2 noise/tape eval.
 Package {
     name: "zencanvas.blood.native"
     ffi: Ffi { symbols: ["*"] }
