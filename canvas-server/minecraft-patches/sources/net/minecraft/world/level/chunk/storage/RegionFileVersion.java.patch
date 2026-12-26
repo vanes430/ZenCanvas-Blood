@@ -9,11 +9,22 @@
          )
      );
      public static final RegionFileVersion VERSION_CUSTOM = register(new RegionFileVersion(127, null, in -> {
-@@ -78,6 +_,7 @@
-         RegionFileVersion version = VERSIONS_BY_NAME.get(optionName);
-         if (version != null) {
-             selected = version;
-+            LOGGER.info("Region-file-compression: {} (blood native region: {}, native noise: {})", optionName, io.canvasmc.canvas.stream.RegionStreamNative.status(), io.canvasmc.canvas.stream.NoiseNative.statusDescription()); // Canvas Blood - B_LINEAR region + noise
-         } else {
-             LOGGER.error(
-                 "Invalid `region-file-compression` value `{}` in server.properties. Please use one of: {}",
+@@ -75,16 +_,8 @@
+     }
+ 
+     public static void configure(final String optionName) {
+-        RegionFileVersion version = VERSIONS_BY_NAME.get(optionName);
+-        if (version != null) {
+-            selected = version;
+-        } else {
+-            LOGGER.error(
+-                "Invalid `region-file-compression` value `{}` in server.properties. Please use one of: {}",
+-                optionName,
+-                String.join(", ", VERSIONS_BY_NAME.keySet())
+-            );
+-        }
++        selected = VERSION_NONE;
++        LOGGER.info("Region storage: B_LINEAR (blood native region: {}, native noise: {})", io.canvasmc.canvas.stream.RegionStreamNative.status(), io.canvasmc.canvas.stream.NoiseNative.statusDescription()); // Canvas Blood - B_LINEAR region + noise
+     }
+ 
+     public static RegionFileVersion getSelected() {
