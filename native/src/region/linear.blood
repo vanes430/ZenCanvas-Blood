@@ -376,6 +376,7 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
         dchk += 1u64
     }
     if !any_dirty { return CS_OK }
+    let flushed: [u8; 16] = [0u8; 16]
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
@@ -398,27 +399,37 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
                 std.os.Errno { .. } => false,
             }
             if !blob_ok { return CS_ERR_IO }
-            let entry: [u8; 16] = [0u8; 16]
-            linear_put_le64(mut entry, 0u64, off)
-            linear_put_le32(mut entry, 8u64, comp_len.to_u32())
-            linear_put_le32(mut entry, 12u64, raw_len.to_u32())
-            let entry_off: u64 = 16u64 + b * 16u64
-            let entry_ok: bool = try {
-                pwrite_slice(r.fd, entry, entry_off)?
-                true
-            } catch {
-                std.os.Errno { .. } => false,
-            }
-            if !entry_ok { return CS_ERR_IO }
             r.offsets[b] = off
             r.comp_lens[b] = comp_len.to_u32()
             r.raw_lens[b] = raw_len.to_u32()
             r.file_size = off + comp_len
-            r.dirty[b] = 0u8
+            flushed[b] = 1u8
         }
         b += 1u64
     }
-    if !fsync_fd(r.fd) { return CS_ERR_IO }
+    let hdr: [u8; 512] = [0u8; 512]
+    linear_put_le32(mut hdr, 0u64, LINEAR_MAGIC)
+    linear_put_le32(mut hdr, 4u64, LINEAR_VERSION)
+    let hb: u64 = 0u64
+    while hb < LINEAR_BUCKETS {
+        let base: u64 = 16u64 + hb * 16u64
+        linear_put_le64(mut hdr, base, r.offsets[hb])
+        linear_put_le32(mut hdr, base + 8u64, r.comp_lens[hb])
+        linear_put_le32(mut hdr, base + 12u64, r.raw_lens[hb])
+        hb += 1u64
+    }
+    let hdr_ok: bool = try {
+        pwrite_slice(r.fd, hdr, 0u64)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !hdr_ok || !fsync_fd(r.fd) { return CS_ERR_IO }
+    let cb: u64 = 0u64
+    while cb < LINEAR_BUCKETS {
+        if flushed[cb] != 0u8 { r.dirty[cb] = 0u8 }
+        cb += 1u64
+    }
     CS_OK
 }
 
@@ -434,11 +445,18 @@ priv fn linear_compact_locked(mut r: LinearRegion) -> bool needs { std.os.Libc, 
     linear_put_le32(mut hdr, 4u64, LINEAR_VERSION)
     let new_offsets: [u64; 16] = [0u64; 16]
     let new_off: u64 = LINEAR_HEADER_BYTES
+    let max_cl: u64 = 0u64
+    let mb: u64 = 0u64
+    while mb < LINEAR_BUCKETS {
+        let cl: u64 = r.comp_lens[mb].to_u64()
+        if cl > max_cl { max_cl = cl }
+        mb += 1u64
+    }
+    let comp: std.bytes.Bytes = if max_cl > 0u64 { std.bytes.Bytes.zeroed(max_cl) } else { std.bytes.Bytes.new() }
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         let cl: u64 = r.comp_lens[b].to_u64()
         if cl > 0u64 {
-            let comp: std.bytes.Bytes = std.bytes.Bytes.zeroed(cl)
             let cbuf: [u8] = comp.slice_mut(0u64, cl)
             let got: u64 = try { pread_slice(r.fd, mut cbuf, r.offsets[b])? } catch { std.os.Errno { .. } => 0u64 }
             if got != cl {
@@ -483,18 +501,20 @@ priv fn close_linear(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.os.Libc
         b += 1u64
     }
     // Fresh files have no dead blobs; force-load/save cycles do, so compact before close.
+    // linear_flush_locked and linear_compact_locked already fsync before returning success.
     if rc == CS_OK && r.fd >= 0i32 && r.file_size > live + live / 4u64 + 1_048_576u64 {
         let _ = linear_compact_locked(mut r)
     }
     if r.fd >= 0i32 {
-        if !fsync_fd(r.fd) { rc = CS_ERR_IO }
         if !close_fd(r.fd) { rc = CS_ERR_IO }
     }
     if r.swap_fd >= 0i32 {
         let _ = close_fd(r.swap_fd)
         r.swap_fd = -1i32
     }
-    unlink_quiet(r.swap_path)
+    if rc == CS_OK {
+        unlink_quiet(r.swap_path)
+    }
     rc
 }
 
