@@ -1,0 +1,104 @@
+/// Exported C ABI entry points for the canvas_stream zlib codec.
+namespace zencanvas.blood.zlib
+
+/// canvas_stream ABI version (`1`).
+@export("cs_abi_version")
+pub fn cs_abi_version() -> u32 { CS_ABI_VERSION }
+
+/// Worst-case compressed size in bytes for `n` input bytes.
+@export("cs_zlib_bound")
+pub fn cs_zlib_bound(n: std.ffi.CSize) -> std.ffi.CSize {
+    std.ffi.CSize.from_u64(zlib_bound(n.to_u64()))
+}
+
+/// Deflates `in[0..in_len)` into `out[0..out_cap)` as one zlib stream at `level` 0..=9.
+///
+/// The parameters lower to the exact canvas_stream_abi.h prototype:
+/// `(int level, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len)`.
+/// The out-length pointer is `MutPtr<u64>` because `@export` refuses mutable target-sized
+/// `CSize`; on LP64/LLP64 `uint64_t *` and `size_t *` have identical ABI.
+@export("cs_zlib_deflate")
+pub fn cs_zlib_deflate(
+    level: i32,
+    input: Option<std.ffi.Ptr<u8>>,
+    in_len: std.ffi.CSize,
+    out: Option<std.ffi.MutPtr<u8>>,
+    out_cap: std.ffi.CSize,
+    out_len: Option<std.ffi.MutPtr<u64>>,
+) -> i32 {
+    provide { std.Unsafe } {
+        let len_ptr = match out_len {
+            .Some(p) => p,
+            .None => return CS_ERR_INVALID_ARG,
+        }
+        if level < 0i32 || level > 9i32 {
+            return CS_ERR_INVALID_ARG
+        }
+        let n: u64 = in_len.to_u64()
+        if n > 0xFFFF_FFFFu64 {
+            return CS_ERR_INVALID_ARG
+        }
+        let cap: u64 = out_cap.to_u64()
+        if n > 0u64 && (input.is_none() || out.is_none()) {
+            return CS_ERR_INVALID_ARG
+        }
+        if out.is_none() && cap > 0u64 {
+            return CS_ERR_INVALID_ARG
+        }
+        if cap < zlib_bound(n) {
+            return CS_ERR_TOO_LARGE
+        }
+        let source: Vec<u8> = match read_bytes(input, n) {
+            .Some(v) => v,
+            .None => return CS_ERR_INVALID_ARG,
+        }
+        let encoded: Encoded = deflate_stream(level, source.view_of(), cap)
+        if encoded.status != CS_OK {
+            return encoded.status
+        }
+        let written: u64 = encoded.bytes.len()
+        if !write_bytes(out, encoded.bytes.view_of()) {
+            return CS_ERR_INVALID_ARG
+        }
+        len_ptr.write(written)
+        CS_OK
+    }
+}
+
+/// Inflates one zlib stream from `in[0..in_len)` into `out[0..out_cap)`, capped at `limit`
+/// produced bytes.
+///
+/// The parameters lower to the exact canvas_stream_abi.h prototype:
+/// `(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len, size_t limit)`.
+@export("cs_zlib_inflate")
+pub fn cs_zlib_inflate(
+    input: Option<std.ffi.Ptr<u8>>,
+    in_len: std.ffi.CSize,
+    out: Option<std.ffi.MutPtr<u8>>,
+    out_cap: std.ffi.CSize,
+    out_len: Option<std.ffi.MutPtr<u64>>,
+    limit: std.ffi.CSize,
+) -> i32 {
+    provide { std.Unsafe } {
+        let len_ptr = match out_len {
+            .Some(p) => p,
+            .None => return CS_ERR_INVALID_ARG,
+        }
+        let n: u64 = in_len.to_u64()
+        let cap: u64 = out_cap.to_u64()
+        if n > 0u64 && input.is_none() {
+            return CS_ERR_INVALID_ARG
+        }
+        if out.is_none() && cap > 0u64 {
+            return CS_ERR_INVALID_ARG
+        }
+        let source: Vec<u8> = match read_bytes(input, n) {
+            .Some(v) => v,
+            .None => return CS_ERR_INVALID_ARG,
+        }
+        let decoded: Decoded = inflate_stream(source.view_of(), cap, limit.to_u64())
+        let _ = write_bytes(out, decoded.bytes.view_of())
+        len_ptr.write(decoded.written)
+        decoded.status
+    }
+}

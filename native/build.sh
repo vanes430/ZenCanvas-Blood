@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
-# Builds libcanvas_stream for the current OS/arch into the given output directory.
+# Builds the Blood-native libcanvas_stream for the current OS/arch into <output-dir>/<os>-<arch>/.
 # Usage: native/build.sh <output-dir>
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:?usage: native/build.sh <output-dir>}
 mkdir -p "$OUT"
+
+if [ -n "${BLOOD_BIN:-}" ]; then
+  BLOOD=$BLOOD_BIN
+elif command -v blood >/dev/null 2>&1; then
+  BLOOD=$(command -v blood)
+elif [ -x "$HOME/.blood/bin/blood" ]; then
+  BLOOD="$HOME/.blood/bin/blood"
+else
+  echo "native/build.sh: blood not found (install Blood or set BLOOD_BIN)" >&2
+  exit 1
+fi
 
 uname_s=$(uname -s)
 uname_m=$(uname -m)
@@ -21,42 +32,20 @@ case "$uname_m" in
   *) echo "native/build.sh: unsupported arch: $uname_m" >&2; exit 1 ;;
 esac
 
-CC=${CC:-cc}
 if [ "$os" = "windows" ]; then
   LIB=canvas_stream.dll
-  FLAGS=(-O3 -fPIC -shared -I"$ROOT/include" -I"$ROOT/vendor")
+elif [ "$os" = "macos" ]; then
+  LIB=libcanvas_stream.dylib
 else
-  FLAGS=(-O3 -fPIC -shared -Wno-attributes -I"$ROOT/include" -I"$ROOT/vendor" -pthread)
-  if [ "$os" = "macos" ]; then
-    LIB=libcanvas_stream.dylib
-    FLAGS+=(-dynamiclib -install_name @rpath/libcanvas_stream.dylib)
-  else
-    LIB=libcanvas_stream.so
-    FLAGS+=(-Wl,-z,defs)
-  fi
+  LIB=libcanvas_stream.so
 fi
 
 DEST="$OUT/$os-$arch"
 mkdir -p "$DEST"
 TMP="$DEST/.$LIB.tmp.$$"
-NOISE_OBJ="$DEST/.canvas_stream_noise.$$.o"
-trap 'rm -f "$TMP" "$NOISE_OBJ"' EXIT
+trap 'rm -f "$TMP"' EXIT
 
-# Noise math must stay bit-exact with the JVM: no fast-math reassociation, no FMA
-# contraction and no vectorization. Keep -O3 for zlib/region as before.
-NOISE_FLAGS=(-O3 -fPIC -fno-fast-math -ffp-contract=off -fno-tree-vectorize -I"$ROOT/include")
-"$CC" "${NOISE_FLAGS[@]}" -c -o "$NOISE_OBJ" "$ROOT/src/canvas_stream_noise.c"
-
-REGION_SRC=()
-if [ "$os" != "windows" ]; then
-  REGION_SRC=("$ROOT/src/canvas_stream_region.c")
-fi
-"$CC" "${FLAGS[@]}" \
-  -o "$TMP" \
-  "$ROOT/vendor/calx_zlib.c" \
-  "$ROOT/src/canvas_stream_zlib.c" \
-  "${REGION_SRC[@]}" \
-  "$NOISE_OBJ" \
-  -lm
+cd "$ROOT"
+"$BLOOD" build zencanvas.blood.native --emit cdylib --release -o "$TMP"
 mv -f "$TMP" "$DEST/$LIB"
-echo "Built $DEST/$LIB"
+echo "Built $DEST/$LIB (Blood)"

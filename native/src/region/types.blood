@@ -1,0 +1,34 @@
+/// Shared ABI constants, region layout constants and the owned region handle state.
+namespace regionstream
+
+pub const CS_REGION_ABI_VERSION: u32 = 1u32
+
+pub const CS_OK: i32 = 0i32
+pub const CS_ERR_INVALID_ARG: i32 = -1i32
+pub const CS_ERR_IO: i32 = -2i32
+pub const CS_ERR_CORRUPT: i32 = -3i32
+pub const CS_ERR_TOO_LARGE: i32 = -7i32
+pub const CS_ERR_INTERNAL: i32 = -8i32
+pub const CS_ERR_NOT_FOUND: i32 = -9i32
+
+priv const SECTOR: u64 = 4096u64
+priv const HEADER: u64 = 8192u64
+priv const EXTERNAL_THRESHOLD: u32 = 256u32
+priv const HEADER_ENTRIES: u64 = 1024u64
+priv const MAX_SECTOR_COUNT: u32 = 1024u32
+priv const EXTERNAL_FLAG: u8 = 0x80u8
+priv const EXTERNAL_VERSION_MASK: u8 = 0x7Fu8
+
+/// One open `.mca` region file. Held inside an exclusive `std.hot` lease for the duration of every
+/// C-ABI call, which gives each handle the same mutual exclusion as a per-handle mutex.
+priv struct Region {
+    fd: i32,
+    sync: bool,
+    version_id: i32,
+    path: str,
+    folder: str,
+    offsets: [u32; 1024],
+    timestamps: [u32; 1024],
+    file_size: u64,
+    used: std.bytes.Bytes,
+}

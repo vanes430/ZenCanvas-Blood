@@ -1,0 +1,42 @@
+/// Raw-pointer marshalling helpers for the C ABI entry points.
+namespace zencanvas.blood.zlib
+
+/// Copies `len` bytes from a nullable C input pointer into an owned Vec. Returns None when
+/// `len > 0` and the pointer is null; an empty input never reads the pointer.
+pub fn read_bytes(ptr: Option<std.ffi.Ptr<u8>>, len: u64) -> Option<Vec<u8>> needs { std.Unsafe } {
+    if len == 0u64 {
+        let empty: Vec<u8> = []
+        return .Some(move empty)
+    }
+    match ptr {
+        .None => .None,
+        .Some(p) => {
+            let buf: Vec<u8> = Vec.with_capacity_u8(len)
+            let i: u64 = 0u64
+            while i < len {
+                buf.push(p.read_at(i))
+                i += 1u64
+            }
+            .Some(move buf)
+        },
+    }
+}
+
+/// Copies `bytes` into a nullable C output pointer. Returns false only if bytes must be written
+/// to a null pointer.
+pub fn write_bytes(ptr: Option<std.ffi.MutPtr<u8>>, bytes: [u8]) -> bool needs { std.Unsafe } {
+    if bytes.len() == 0u64 {
+        return true
+    }
+    match ptr {
+        .None => false,
+        .Some(p) => {
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                p.write_at(i, bytes[i])
+                i += 1u64
+            }
+            true
+        },
+    }
+}

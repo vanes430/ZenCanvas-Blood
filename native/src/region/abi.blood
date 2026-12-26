@@ -1,0 +1,227 @@
+/// Exported C ABI (`cs_region_*`) over the pure-Blood Anvil region engine.
+/// Handles are opaque `std.hot` shared boxes holding one `Region`. Every call leases the box
+/// exclusively (retrying briefly when another thread is inside a call), which is the per-handle
+/// mutual exclusion; `close` retires the box and closes the descriptor.
+namespace regionstream
+
+priv const REGION_KEY: std.hot.BoxKey<Region> = std.hot.box_key<Region>()
+
+priv struct Held {
+    priv lease: std.hot.BoxLease<Region>,
+    priv state: Region,
+}
+
+priv fn cstr_to_owned(c: std.ffi.CStr) -> Option<str> {
+    let s: str = try {
+        c.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}
+
+priv fn claim(handle: u64) -> Result<Held, i32> needs { std.sys.Clock } {
+    if handle == 0u64 { return .Err(CS_ERR_INVALID_ARG) }
+    loop {
+        match std.hot.try_box_lease<Region>(handle, REGION_KEY) {
+            .Claimed { value: pair } => {
+                let (lease, state) = move pair
+                return .Ok(Held { lease, state })
+            },
+            .Invalid => return .Err(CS_ERR_INVALID_ARG),
+            .Busy => {
+                std.sys.Clock.sleep(std.time.nanos(200_000u64))
+            },
+        }
+    }
+}
+
+priv fn put_back(move h: Held) {
+    let Held { lease, state } = move h
+    std.hot.box_restore(move lease, move state)
+}
+
+@export("cs_region_abi_version")
+pub fn c_region_abi_version() -> u32 { CS_REGION_ABI_VERSION }
+
+@export("cs_region_file_exists")
+pub fn c_region_file_exists(path: Option<std.ffi.CStr>) -> i32 {
+    let p: str = match path {
+        .Some(c) => match cstr_to_owned(c) {
+            .Some(s) => s,
+            .None => return 0i32,
+        },
+        .None => return 0i32,
+    }
+    provide { std.os.FdAtSys } {
+        if regular_file_size(p) is .Some(_) { 1i32 } else { 0i32 }
+    }
+}
+
+@export("cs_region_open")
+pub fn c_region_open(
+    path: Option<std.ffi.CStr>,
+    folder: Option<std.ffi.CStr>,
+    sync: i32,
+    version_id: i32,
+) -> u64 {
+    let p: str = match path {
+        .Some(c) => match cstr_to_owned(c) {
+            .Some(s) => s,
+            .None => return 0u64,
+        },
+        .None => return 0u64,
+    }
+    let f: str = match folder {
+        .Some(c) => match cstr_to_owned(c) {
+            .Some(s) => s,
+            .None => return 0u64,
+        },
+        .None => return 0u64,
+    }
+    provide { std.os.Libc, std.os.FdAtSys, RegionSys } {
+        let reg: Region = match open_region(move p, move f, sync != 0i32, version_id) {
+            .Some(v) => v,
+            .None => return 0u64,
+        }
+        match std.hot.try_box_new_shared_with_key<Region>(move reg, REGION_KEY) {
+            .Ok(h) => h,
+            .Err(lost) => {
+                let _ = close_region(lost)
+                0u64
+            },
+        }
+    }
+}
+
+@export("cs_region_close")
+pub fn c_region_close(handle: u64) -> i32 {
+    if handle == 0u64 { return CS_ERR_INVALID_ARG }
+    provide { std.os.Libc, RegionSys, std.sys.Clock.Live } {
+        loop {
+            match std.hot.try_box_lease<Region>(handle, REGION_KEY) {
+                .Claimed { value: pair } => {
+                    let (lease, state) = move pair
+                    std.hot.box_retire(move lease)
+                    return close_region(state)
+                },
+                .Invalid => return CS_ERR_INVALID_ARG,
+                .Busy => {
+                    std.sys.Clock.sleep(std.time.nanos(200_000u64))
+                },
+            }
+        }
+    }
+}
+
+@export("cs_region_get")
+pub fn c_region_get(
+    handle: u64,
+    x: i32,
+    z: i32,
+    out: Option<std.ffi.MutPtr<u8>>,
+    out_cap: std.ffi.CSize,
+    out_len: Option<std.ffi.MutPtr<u64>>,
+    out_version: Option<std.ffi.MutPtr<u8>>,
+    out_external: Option<std.ffi.MutPtr<i32>>,
+) -> i32 {
+    let len_ptr: std.ffi.MutPtr<u64> = match out_len {
+        .Some(p) => p,
+        .None => return CS_ERR_INVALID_ARG,
+    }
+    provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
+        let held: Held = match claim(handle) {
+            .Ok(h) => move h,
+            .Err(code) => return code,
+        }
+        let rc: i32 = read_chunk_locked(
+            held.state,
+            x,
+            z,
+            out,
+            out_cap.to_u64(),
+            len_ptr,
+            out_version,
+            out_external,
+        )
+        put_back(move held)
+        rc
+    }
+}
+
+@export("cs_region_put")
+pub fn c_region_put(
+    handle: u64,
+    x: i32,
+    z: i32,
+    data: Option<std.ffi.Ptr<u8>>,
+    len: std.ffi.CSize,
+) -> i32 {
+    let len_u64: u64 = len.to_u64()
+    let src: std.ffi.Ptr<u8> = match data {
+        .Some(p) => p,
+        .None => return CS_ERR_INVALID_ARG,
+    }
+    if len_u64 < 5u64 { return CS_ERR_INVALID_ARG }
+    provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
+        let held: Held = match claim(handle) {
+            .Ok(h) => move h,
+            .Err(code) => return code,
+        }
+        let rc: i32 = put_locked(mut held.state, x, z, src, len_u64)
+        put_back(move held)
+        rc
+    }
+}
+
+@export("cs_region_clear")
+pub fn c_region_clear(handle: u64, x: i32, z: i32) -> i32 {
+    provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
+        let held: Held = match claim(handle) {
+            .Ok(h) => move h,
+            .Err(code) => return code,
+        }
+        let rc: i32 = clear_locked(mut held.state, x, z)
+        put_back(move held)
+        rc
+    }
+}
+
+@export("cs_region_has")
+pub fn c_region_has(handle: u64, x: i32, z: i32) -> i32 {
+    provide { std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
+        let held: Held = match claim(handle) {
+            .Ok(h) => move h,
+            .Err(_) => return 0i32,
+        }
+        let present: bool = has_locked(held.state, x, z)
+        put_back(move held)
+        if present { 1i32 } else { 0i32 }
+    }
+}
+
+@export("cs_region_exists")
+pub fn c_region_exists(handle: u64, x: i32, z: i32) -> i32 {
+    provide { std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
+        let held: Held = match claim(handle) {
+            .Ok(h) => move h,
+            .Err(_) => return 0i32,
+        }
+        let present: bool = exists_locked(held.state, x, z)
+        put_back(move held)
+        if present { 1i32 } else { 0i32 }
+    }
+}
+
+@export("cs_region_flush")
+pub fn c_region_flush(handle: u64) -> i32 {
+    provide { std.os.Libc, RegionSys, std.sys.Clock.Live } {
+        let held: Held = match claim(handle) {
+            .Ok(h) => move h,
+            .Err(code) => return code,
+        }
+        let rc: i32 = flush_locked(held.state)
+        put_back(move held)
+        rc
+    }
+}

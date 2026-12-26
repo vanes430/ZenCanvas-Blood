@@ -1,0 +1,475 @@
+/// Anvil `.mca` sector allocator, header codec, record read/write and external `.mcc` handling.
+namespace regionstream
+
+priv fn be32_read(buf: [u8], at: u64) -> u32 {
+    (buf[at].to_u32() << 24u32)
+        | (buf[at + 1u64].to_u32() << 16u32)
+        | (buf[at + 2u64].to_u32() << 8u32)
+        | buf[at + 3u64].to_u32()
+}
+
+priv fn put_be32(mut buf: [u8], at: u64, v: u32) {
+    buf[at] = ((v >> 24u32) & 0xFFu32).to_u8()
+    buf[at + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[at + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[at + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+priv fn region_index(x: i32, z: i32) -> u32 {
+    ((x & 31i32) + (z & 31i32) * 32i32).to_u32()
+}
+
+priv fn valid_compression_id(id: u8) -> bool {
+    id >= 1u8 && id <= 4u8
+}
+
+priv fn join_external(folder: str, x: i32, z: i32) -> str {
+    "${folder}/c.${x}.${z}.mcc"
+}
+
+/// Reads up to `buf.len` bytes at `off`; an I/O error reads as zero bytes (callers treat any
+/// short result as missing/invalid header data).
+priv fn read_some_at(fd: i32, mut buf: [u8], off: u64) -> u64 needs { std.os.Libc } {
+    try {
+        pread_slice(fd, mut buf, off)?
+    } catch {
+        std.os.Errno { .. } => 0u64,
+    }
+}
+
+priv fn used_get(r: Region, sector: u64) -> bool {
+    sector < r.used.len() && r.used.byte(sector) != 0u8
+}
+
+priv fn used_reserve(mut r: Region, sectors: u64) {
+    if sectors <= r.used.len() { return }
+    let cap: u64 = if r.used.len() > 0u64 { r.used.len() } else { 64u64 }
+    while cap < sectors { cap = cap * 2u64 }
+    r.used.resize(cap, 0u8)
+}
+
+priv fn used_mark(mut r: Region, sector: u64, count: u64, value: bool) {
+    used_reserve(mut r, sector + count)
+    let i: u64 = 0u64
+    let v: u8 = if value { 1u8 } else { 0u8 }
+    while i < count {
+        r.used.set(sector + i, v)
+        i += 1u64
+    }
+}
+
+/// Number of sectors a header entry really occupies (Paper stores count 255 when the real count
+/// comes from the record's length word). Returns `(count, ok)`.
+priv fn entry_sector_count(r: Region, offset: u32) -> (u32, bool) needs { std.os.Libc } {
+    if offset == 0u32 { return (0u32, false) }
+    let sector: u32 = offset >> 8u32
+    let count: u32 = offset & 0xFFu32
+    if sector < 2u32 || count == 0u32 { return (0u32, false) }
+    if count == 255u32 {
+        let lenbuf: [u8; 4] = [0u8; 4]
+        let got: u64 = read_some_at(r.fd, mut lenbuf, sector.to_u64() * SECTOR)
+        if got != 4u64 { return (0u32, false) }
+        let len: u32 = be32_read(lenbuf, 0u64)
+        let computed: u64 = (len.to_u64() + 4u64) / SECTOR + 1u64
+        count = computed.to_u32()
+    }
+    if count == 0u32 { return (0u32, false) }
+    (count, true)
+}
+
+priv fn ensure_used_capacity_for_file(mut r: Region) {
+    let file_sectors: u64 = (r.file_size + SECTOR - 1u64) / SECTOR
+    let need: u64 = if file_sectors < 64u64 { 64u64 } else { file_sectors + 64u64 }
+    used_reserve(mut r, need)
+}
+
+priv fn mark_header_sectors(mut r: Region) needs { std.os.Libc } {
+    used_mark(mut r, 0u64, 2u64, true)
+    let i: u64 = 0u64
+    while i < HEADER_ENTRIES {
+        let off: u32 = r.offsets[i]
+        if off != 0u32 {
+            let pair: (u32, bool) = entry_sector_count(r, off)
+            let count: u32 = pair.0
+            let ok: bool = pair.1
+            let sector: u32 = off >> 8u32
+            if ok && sector >= 2u32 && sector.to_u64() * SECTOR <= r.file_size {
+                used_mark(mut r, sector.to_u64(), count.to_u64(), true)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// First-fit free run starting at sector 2 (sectors 0..1 are the header).
+priv fn allocate_sectors(mut r: Region, need: u32) -> u32 {
+    if need == 0u32 { return 0u32 }
+    let file_sectors: u64 = (r.file_size + SECTOR - 1u64) / SECTOR
+    used_reserve(mut r, file_sectors + need.to_u64() + 64u64)
+    let limit: u64 = r.used.len()
+    let run_start: u64 = 2u64
+    let run_len: u64 = 0u64
+    let s: u64 = 2u64
+    while s < limit {
+        if !used_get(r, s) {
+            if run_len == 0u64 { run_start = s }
+            run_len += 1u64
+            if run_len >= need.to_u64() {
+                used_mark(mut r, run_start, need.to_u64(), true)
+                return run_start.to_u32()
+            }
+        } else {
+            run_len = 0u64
+        }
+        s += 1u64
+    }
+    0u32
+}
+
+priv fn write_header(mut r: Region) -> bool needs { RegionSys } {
+    let store: std.bytes.Bytes = std.bytes.Bytes.zeroed(HEADER)
+    let hbuf: [u8] = store.slice_mut(0u64, HEADER)
+    let i: u64 = 0u64
+    while i < HEADER_ENTRIES {
+        put_be32(mut hbuf, i * 4u64, r.offsets[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < HEADER_ENTRIES {
+        put_be32(mut hbuf, SECTOR + j * 4u64, r.timestamps[j])
+        j += 1u64
+    }
+    let ok: bool = try {
+        pwrite_slice(r.fd, store.view_of(), 0u64)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if ok && r.file_size < HEADER { r.file_size = HEADER }
+    ok
+}
+
+/// Writes the compressed payload into a unique temporary sibling file, fsyncs it and closes it.
+/// Returns the temp path on success; the caller renames it to the `.mcc` name or unlinks it.
+priv fn write_external_temp(folder: str, payload: std.ffi.Ptr<u8>, len: u64) -> Option<str> needs { std.Unsafe, std.os.Libc, RegionSys } {
+    let template: str = "${folder}/tmp-region-XXXXXX"
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(template.len + 1u64)
+    buf.push_str(template)
+    buf.push_byte(0u8)
+    let tlen: u64 = buf.len()
+    let fd: i32 = try {
+        RegionSys.mkstemp(mut buf.slice_mut(0u64, tlen))?
+    } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    let rc: bool = true
+    if len > 0u64 {
+        if !pwrite_raw_full(fd, payload, len, 0u64) { rc = false }
+    }
+    if rc && !fsync_fd(fd) { rc = false }
+    if !close_fd(fd) { rc = false }
+    let path_r: Result<str, std.Malformed> = try {
+        Result<str, std.Malformed>.Ok(std.bytes.to_str(buf.view_range(0u64, tlen - 1u64))?)
+    } catch {
+        e => Result<str, std.Malformed>.Err(e),
+    }
+    let path: str = match path_r {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if !rc {
+        unlink_quiet(path)
+        return .None
+    }
+    .Some(path)
+}
+
+/// Opens/creates the region file and loads + validates its header. `None` on I/O or allocation failure.
+priv fn open_region(move path: str, move folder: str, sync: bool, version_id: i32) -> Option<Region> needs { std.os.Libc, std.os.FdAtSys, RegionSys } {
+    let fd: i32 = open_region_fd(path, sync)
+    if fd < 0i32 { return .None }
+    let size_opt: Option<u64> = fstat_size(fd)
+    if size_opt is .None {
+        let _ = close_fd(fd)
+        return .None
+    }
+    let file_size: u64 = size_opt ?? 0u64
+
+    let store: std.bytes.Bytes = std.bytes.Bytes.zeroed(HEADER)
+    let hbuf: [u8] = store.slice_mut(0u64, HEADER)
+    let _ = read_some_at(fd, mut hbuf, 0u64)
+    let hv: [u8] = store.view_of()
+    let offsets: [u32; 1024] = [0u32; 1024]
+    let timestamps: [u32; 1024] = [0u32; 1024]
+    let i: u64 = 0u64
+    while i < HEADER_ENTRIES {
+        offsets[i] = be32_read(hv, i * 4u64)
+        timestamps[i] = be32_read(hv, SECTOR + i * 4u64)
+        i += 1u64
+    }
+    let state = Region {
+        fd,
+        sync,
+        version_id,
+        path,
+        folder,
+        offsets,
+        timestamps,
+        file_size,
+        used: std.bytes.Bytes.new(),
+    }
+    ensure_used_capacity_for_file(mut state)
+    mark_header_sectors(mut state)
+    .Some(move state)
+}
+
+/// Reads one chunk record. `out_len` is guaranteed non-null by the caller.
+priv fn read_chunk_locked(
+    r: Region,
+    x: i32,
+    z: i32,
+    out: Option<std.ffi.MutPtr<u8>>,
+    out_cap: u64,
+    out_len: std.ffi.MutPtr<u64>,
+    out_version: Option<std.ffi.MutPtr<u8>>,
+    out_external: Option<std.ffi.MutPtr<i32>>,
+) -> i32 needs { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys } {
+    let idx: u32 = region_index(x, z)
+    let off: u32 = r.offsets[idx]
+    if off == 0u32 { return CS_ERR_NOT_FOUND }
+    let sector: u32 = off >> 8u32
+    let count: u32 = off & 0xFFu32
+    if sector < 2u32 { return CS_ERR_CORRUPT }
+    if count == 255u32 {
+        let lenbuf: [u8; 4] = [0u8; 4]
+        let got: i64 = try {
+            pread_slice(r.fd, mut lenbuf, sector.to_u64() * SECTOR)?.to_i64()
+        } catch {
+            std.os.Errno { .. } => -1i64,
+        }
+        if got != 4i64 { return CS_ERR_IO }
+        let len: u32 = be32_read(lenbuf, 0u64)
+        count = ((len.to_u64() + 4u64) / SECTOR + 1u64).to_u32()
+    }
+    if count == 0u32 || count > MAX_SECTOR_COUNT { return CS_ERR_CORRUPT }
+
+    let hdr: [u8; 5] = [0u8; 5]
+    let got_hdr: u64 = read_some_at(r.fd, mut hdr, sector.to_u64() * SECTOR)
+    if got_hdr != 5u64 { return CS_ERR_CORRUPT }
+    let length: u32 = be32_read(hdr, 0u64)
+    let version: u8 = hdr[4]
+    if length == 0u32 { return CS_ERR_NOT_FOUND }
+
+    if (version & EXTERNAL_FLAG) != 0u8 {
+        let ev: u8 = version & EXTERNAL_VERSION_MASK
+        if !valid_compression_id(ev) && ev != 127u8 { return CS_ERR_CORRUPT }
+        let ext: str = join_external(r.folder, x, z)
+        let esize: u64 = match regular_file_size(ext) {
+            .Some(v) => v,
+            .None => return CS_ERR_NOT_FOUND,
+        }
+        out_len.write(esize)
+        if out_version is .Some(vp) { vp.write(ev) }
+        if out_external is .Some(ep) { ep.write(1i32) }
+        match out {
+            .Some(op) => {
+                if out_cap < esize { return CS_ERR_TOO_LARGE }
+                let fd: i32 = open_read_fd(ext)
+                if fd < 0i32 { return CS_ERR_IO }
+                let ok: bool = pread_raw_full(fd, op, esize, 0u64)
+                let _ = close_fd(fd)
+                if ok { CS_OK } else { CS_ERR_IO }
+            },
+            .None => CS_ERR_TOO_LARGE,
+        }
+    } else {
+        if !valid_compression_id(version) && version != 127u8 { return CS_ERR_CORRUPT }
+        let stream_len: i64 = length.to_i64() - 1i64
+        let sectors_bytes: u64 = count.to_u64() * SECTOR
+        if stream_len < 0i64 || stream_len.to_u64() > sectors_bytes - 5u64 {
+            return CS_ERR_CORRUPT
+        }
+        let need: u64 = stream_len.to_u64()
+        out_len.write(need)
+        if out_version is .Some(vp) { vp.write(version) }
+        if out_external is .Some(ep) { ep.write(0i32) }
+        match out {
+            .Some(op) => {
+                if out_cap < need { return CS_ERR_TOO_LARGE }
+                if need > 0u64 {
+                    if !pread_raw_full(r.fd, op, need, sector.to_u64() * SECTOR + 5u64) {
+                        return CS_ERR_IO
+                    }
+                }
+                CS_OK
+            },
+            .None => CS_ERR_TOO_LARGE,
+        }
+    }
+}
+
+/// Writes a full 5-byte header + payload record, allocating sectors and switching to `.mcc`
+/// when the record needs at least 256 sectors.
+priv fn put_locked(
+    mut r: Region,
+    x: i32,
+    z: i32,
+    data: std.ffi.Ptr<u8>,
+    len: u64,
+) -> i32 needs { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys } {
+    let idx: u32 = region_index(x, z)
+    let old_off: u32 = r.offsets[idx]
+    let old_sector: u32 = old_off >> 8u32
+    let old_count: u32 = 0u32
+    if old_off != 0u32 {
+        let pair: (u32, bool) = entry_sector_count(r, old_off)
+        if pair.1 { old_count = pair.0 }
+    }
+
+    let sectors_needed: u32 = ((len + SECTOR - 1u64) / SECTOR).to_u32()
+    let external: bool = sectors_needed >= EXTERNAL_THRESHOLD
+    let alloc_sectors: u32 = if external { 1u32 } else { sectors_needed }
+    let new_sector: u32 = allocate_sectors(mut r, alloc_sectors)
+    if new_sector == 0u32 { return CS_ERR_IO }
+    let start_off: u64 = new_sector.to_u64() * SECTOR
+
+    if external {
+        let version: u8 = data.read_at(4u64)
+        let tmp: str = match write_external_temp(r.folder, data.byte_add(5u64), len - 5u64) {
+            .Some(p) => p,
+            .None => {
+                used_mark(mut r, new_sector.to_u64(), alloc_sectors.to_u64(), false)
+                return CS_ERR_IO
+            },
+        }
+        let stub: [u8; 5] = [0u8; 5]
+        stub[3] = 1u8
+        stub[4] = version | EXTERNAL_FLAG
+        let stub_ok: bool = try {
+            pwrite_slice(r.fd, stub, start_off)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !stub_ok {
+            unlink_quiet(tmp)
+            used_mark(mut r, new_sector.to_u64(), alloc_sectors.to_u64(), false)
+            return CS_ERR_IO
+        }
+        let end: u64 = start_off + 5u64
+        if end > r.file_size { r.file_size = end }
+        let ext_path: str = join_external(r.folder, x, z)
+        r.offsets[idx] = (new_sector << 8u32) | (alloc_sectors & 0xFFu32)
+        r.timestamps[idx] = now_seconds()
+        if !write_header(mut r) {
+            unlink_quiet(tmp)
+            used_mark(mut r, new_sector.to_u64(), alloc_sectors.to_u64(), false)
+            return CS_ERR_IO
+        }
+        let rc: i32 = CS_OK
+        if !rename_path(tmp, ext_path) { rc = CS_ERR_IO }
+        unlink_quiet(tmp)
+        if old_sector >= 2u32 && old_count > 0u32 {
+            used_mark(mut r, old_sector.to_u64(), old_count.to_u64(), false)
+        }
+        rc
+    } else {
+        if !pwrite_raw_full(r.fd, data, len, start_off) {
+            used_mark(mut r, new_sector.to_u64(), alloc_sectors.to_u64(), false)
+            return CS_ERR_IO
+        }
+        let end: u64 = start_off + len
+        if end > r.file_size { r.file_size = end }
+        let ext_path: str = join_external(r.folder, x, z)
+        r.offsets[idx] = (new_sector << 8u32) | (alloc_sectors & 0xFFu32)
+        r.timestamps[idx] = now_seconds()
+        if !write_header(mut r) {
+            used_mark(mut r, new_sector.to_u64(), alloc_sectors.to_u64(), false)
+            return CS_ERR_IO
+        }
+        unlink_quiet(ext_path)
+        if old_sector >= 2u32 && old_count > 0u32 {
+            used_mark(mut r, old_sector.to_u64(), old_count.to_u64(), false)
+        }
+        CS_OK
+    }
+}
+
+priv fn clear_locked(mut r: Region, x: i32, z: i32) -> i32 needs { std.os.Libc, std.os.FdAtSys, RegionSys } {
+    let idx: u32 = region_index(x, z)
+    let off: u32 = r.offsets[idx]
+    let rc: i32 = CS_OK
+    if off != 0u32 {
+        let pair: (u32, bool) = entry_sector_count(r, off)
+        let count: u32 = pair.0
+        let ok: bool = pair.1
+        let sector: u32 = off >> 8u32
+        r.offsets[idx] = 0u32
+        r.timestamps[idx] = now_seconds()
+        if !write_header(mut r) { rc = CS_ERR_IO }
+        let ext: str = join_external(r.folder, x, z)
+        unlink_quiet(ext)
+        if ok && sector >= 2u32 && count > 0u32 {
+            used_mark(mut r, sector.to_u64(), count.to_u64(), false)
+        }
+    }
+    rc
+}
+
+priv fn has_locked(r: Region, x: i32, z: i32) -> bool {
+    r.offsets[region_index(x, z)] != 0u32
+}
+
+priv fn exists_locked(r: Region, x: i32, z: i32) -> bool needs { std.os.Libc, std.os.FdAtSys } {
+    let idx: u32 = region_index(x, z)
+    let off: u32 = r.offsets[idx]
+    if off == 0u32 { return false }
+    let sector: u32 = off >> 8u32
+    let count: u32 = off & 0xFFu32
+    if sector < 2u32 || count == 0u32 { return false }
+    let hdr: [u8; 5] = [0u8; 5]
+    let got: u64 = read_some_at(r.fd, mut hdr, sector.to_u64() * SECTOR)
+    if got != 5u64 { return false }
+    let length: u32 = be32_read(hdr, 0u64)
+    let version: u8 = hdr[4]
+    if (version & EXTERNAL_FLAG) != 0u8 {
+        let ev: u8 = version & EXTERNAL_VERSION_MASK
+        if !valid_compression_id(ev) && ev != 127u8 { return false }
+        let ext: str = join_external(r.folder, x, z)
+        regular_file_size(ext) is .Some
+    } else if valid_compression_id(version) || version == 127u8 {
+        if length == 0u32 { return false }
+        let stream_len: i64 = length.to_i64() - 1i64
+        stream_len >= 0i64 && stream_len.to_u64() <= count.to_u64() * SECTOR
+    } else {
+        false
+    }
+}
+
+priv fn flush_locked(r: Region) -> i32 needs { std.os.Libc } {
+    if r.fd >= 0i32 && fsync_fd(r.fd) { CS_OK } else { CS_ERR_IO }
+}
+
+/// Flushes, pads the file to a sector boundary (as the C engine does), fsyncs and closes it.
+priv fn close_region(r: Region) -> i32 needs { std.os.Libc, RegionSys } {
+    let rc: i32 = CS_OK
+    if r.fd >= 0i32 {
+        let size_opt: Option<u64> = fstat_size(r.fd)
+        if size_opt is .Some(size) {
+            let padded: u64 = ((size + SECTOR - 1u64) / SECTOR) * SECTOR
+            if size != padded && padded > 0u64 {
+                let zero: [u8; 1] = [0u8; 1]
+                let ok: bool = try {
+                    pwrite_slice(r.fd, zero, padded - 1u64)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                }
+                if !ok { rc = CS_ERR_IO }
+            }
+        }
+        if !fsync_fd(r.fd) { rc = CS_ERR_IO }
+        if !close_fd(r.fd) { rc = CS_ERR_IO }
+    }
+    rc
+}

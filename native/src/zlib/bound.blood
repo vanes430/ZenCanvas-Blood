@@ -1,0 +1,19 @@
+/// Safe worst-case output bound for std.compress.deflate's zlib encoder.
+namespace zencanvas.blood.zlib
+
+/// Upper bound on the bytes `deflate_zlib_level_into` can append for `n` input bytes at any
+/// level 0..=9, including empty input and errors.
+///
+/// Every non-tiny block chooses the smallest of dynamic, fixed, and stored encodings, so a block
+/// never exceeds its stored form: about 5 bytes of header per 32 KiB encoder block plus a
+/// 5-byte RFC 1951 stored-block header per 65,535-byte chunk, and 6 bytes for the zlib wrapper.
+/// The shifted tail terms below cover that comfortably for every `n` (the 64-byte constant also
+/// covers the tiny fixed-literal paths and an empty input's 8-byte stream).
+pub fn zlib_bound(n: u64) -> u64 {
+    let extra: u64 = (n >> 12u64) + (n >> 14u64) + (n >> 25u64) + 64u64
+    if n > std.u64.MAX - extra {
+        std.u64.MAX
+    } else {
+        n + extra
+    }
+}

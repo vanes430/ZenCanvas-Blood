@@ -19,7 +19,7 @@ fi
 
 JAR_NAME=$(basename "$JAR")
 TAG="26.1.2-build.${BUILD_NUMBER}"
-TITLE="ZenCanvas-Calx 26.1.2 — Build ${BUILD_NUMBER}"
+TITLE="ZenCanvas-Blood 26.1.2 — Build ${BUILD_NUMBER}"
 SHA=$(git rev-parse --short HEAD)
 BRANCH=$(git branch --show-current)
 

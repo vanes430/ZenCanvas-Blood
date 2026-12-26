@@ -1,0 +1,27 @@
+/// C ABI status codes and mapping from std.compress.deflate errors.
+namespace zencanvas.blood.zlib
+
+pub const CS_ABI_VERSION: u32 = 1u32
+
+pub const CS_OK: i32 = 0i32
+pub const CS_ERR_INVALID_ARG: i32 = -1i32
+pub const CS_ERR_IO: i32 = -2i32
+pub const CS_ERR_CORRUPT: i32 = -3i32
+pub const CS_ERR_TRUNCATED: i32 = -4i32
+pub const CS_ERR_CHECKSUM: i32 = -5i32
+pub const CS_ERR_DICTIONARY: i32 = -6i32
+pub const CS_ERR_TOO_LARGE: i32 = -7i32
+pub const CS_ERR_INTERNAL: i32 = -8i32
+pub const CS_ERR_NOT_FOUND: i32 = -9i32
+
+/// Maps a decoder error onto the canvas_stream status code with the same meaning.
+pub fn inflate_status(err: std.compress.deflate.Error) -> i32 {
+    match err {
+        std.compress.deflate.Error.Malformed => CS_ERR_CORRUPT,
+        std.compress.deflate.Error.Truncated => CS_ERR_TRUNCATED,
+        std.compress.deflate.Error.OutputTooLarge => CS_ERR_TOO_LARGE,
+        std.compress.deflate.Error.ChecksumMismatch => CS_ERR_CHECKSUM,
+        std.compress.deflate.Error.BlockLimit => CS_ERR_INTERNAL,
+        std.compress.deflate.Error.UnsupportedDictionary => CS_ERR_DICTIONARY,
+    }
+}
