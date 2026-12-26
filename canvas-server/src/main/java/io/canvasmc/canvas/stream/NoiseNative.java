@@ -408,7 +408,9 @@ public final class NoiseNative {
     }
 
     private static final class Scratch {
-        final Arena arena = Arena.ofAuto();
+        // Scratch is ThreadLocal: a confined arena's segments skip the SharedSession acquire/release
+        // CAS that Arena.ofAuto() performs on every FFM downcall across worker threads.
+        final Arena arena = Arena.ofConfined();
         MemorySegment out = MemorySegment.NULL;
         long outCapacity;
         MemorySegment flatCaches = MemorySegment.NULL;

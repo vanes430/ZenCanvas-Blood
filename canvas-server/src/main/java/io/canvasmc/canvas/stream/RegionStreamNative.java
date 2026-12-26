@@ -53,10 +53,11 @@ public final class RegionStreamNative {
     }
 
     private static final class Scratch {
-        final Arena arena = Arena.ofAuto();
-        final MemorySegment length = this.arena.allocate(ValueLayout.JAVA_LONG);
-        final MemorySegment version = this.arena.allocate(ValueLayout.JAVA_BYTE);
-        final MemorySegment external = this.arena.allocate(ValueLayout.JAVA_INT);
+        // Heap-backed segments use the no-op global session: Arena.ofAuto()/ofShared() segments make
+        // every FFM downcall acquire/release a contended SharedSession counter across worker threads.
+        final MemorySegment length = MemorySegment.ofArray(new long[1]);
+        final MemorySegment version = MemorySegment.ofArray(new byte[1]);
+        final MemorySegment external = MemorySegment.ofArray(new int[1]);
         byte[] data = new byte[128 * 1024];
     }
 
