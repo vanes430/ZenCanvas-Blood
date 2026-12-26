@@ -1,0 +1,15 @@
+--- a/net/minecraft/world/level/levelgen/DensityFunction.java
++++ b/net/minecraft/world/level/levelgen/DensityFunction.java
+@@ -64,6 +_,12 @@
+         DensityFunction.FunctionContext forIndex(int index);
+ 
+         void fillAllDirectly(double[] output, DensityFunction function);
++
++        // Canvas start - native worldgen batch noise
++        default boolean canvas$fillNoise(final DensityFunctions.Noise noise, final double[] output) {
++            return false;
++        }
++        // Canvas end - native worldgen batch noise
+     }
+ 
+     interface FunctionContext {

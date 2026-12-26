@@ -1,0 +1,226 @@
+/// Native ZenCanvas 26.1.2 NormalNoise kernel.
+///
+/// Mirrors net.minecraft.world.level.levelgen.synth.NormalNoise/PerlinNoise/ImprovedNoise
+/// (double-precision variant, as shipped in 26.1.2) operation for operation. Calx evaluates
+/// every f64 operation separately and never fuses one into the next, matching Java.
+///
+/// Descriptor layout (little-endian, 8-byte aligned, built by Java):
+///   +0   u32 firstCount          octaves in the first PerlinNoise
+///   +4   u32 secondCount         octaves in the second PerlinNoise
+///   +8   f64 valueFactor         NormalNoise.valueFactor
+///   +16  records[firstCount + secondCount], each 304 bytes:
+///        +0   f64 inputFactor     lowestFreqInputFactor * 2^octave
+///        +8   f64 amplitude       amplitudes[octave]
+///        +16  f64 valueFactor     lowestFreqValueFactor / 2^octave
+///        +24  f64 xo
+///        +32  f64 yo
+///        +40  f64 zo
+///        +48  u8  p[256]          permutation table
+/// Absent octaves have amplitude 0.0 and p zeroed; they are skipped, like Java's null entries.
+
+const RECORD_BYTES: usize = 304
+const PERM_OFFSET: usize = 48
+const RECORDS_OFFSET: usize = 16
+const INPUT_FACTOR: f64 = 1.0181268882175227
+const WRAP_ROUND_OFF: f64 = 33554432.0
+
+const GRAD: [f64; 64] = [
+    1.0, 1.0, 0.0, 0.0,
+    -1.0, 1.0, 0.0, 0.0,
+    1.0, -1.0, 0.0, 0.0,
+    -1.0, -1.0, 0.0, 0.0,
+    1.0, 0.0, 1.0, 0.0,
+    -1.0, 0.0, 1.0, 0.0,
+    1.0, 0.0, -1.0, 0.0,
+    -1.0, 0.0, -1.0, 0.0,
+    0.0, 1.0, 1.0, 0.0,
+    0.0, -1.0, 1.0, 0.0,
+    0.0, 1.0, -1.0, 0.0,
+    0.0, -1.0, -1.0, 0.0,
+    1.0, 1.0, 0.0, 0.0,
+    0.0, -1.0, 1.0, 0.0,
+    -1.0, 1.0, 0.0, 0.0,
+    0.0, -1.0, -1.0, 0.0,
+]
+
+unsafe fn read_u32(p: *const u8, off: usize) -> u32 {
+    return unsafe { p.add(off).cast<u32>().read() }
+}
+
+unsafe fn read_f64(p: *const u8, off: usize) -> f64 {
+    return unsafe { p.add(off).cast<f64>().read() }
+}
+
+unsafe fn read_u8(p: *const u8, off: usize) -> u8 {
+    return unsafe { p.add(off).read() }
+}
+
+fn wrap_value(v: f64) -> f64 {
+    // PerlinNoise.wrap: x - Mth.lfloor(x / 3.3554432E7 + 0.5) * 3.3554432E7
+    return v - (v / WRAP_ROUND_OFF + 0.5).floor() * WRAP_ROUND_OFF
+}
+
+unsafe fn perm_at(rec: *const u8, index: i32) -> i32 {
+    return unsafe { i32(read_u8(rec, PERM_OFFSET + usize.wrap(index & 0xFF))) }
+}
+
+/// ImprovedNoise.sampleAndLerp, with the double-precision fractions and smoothstep.
+unsafe fn sample_and_lerp(rec: *const u8, x: i32, y: i32, z: i32,
+                          xr: f64, yr: f64, zr: f64, yr_original: f64) -> f64 {
+    return unsafe {
+        let x0 = x & 0xFF
+        let x1 = (x + 1) & 0xFF
+        let p0 = perm_at(rec, x0)
+        let p1 = perm_at(rec, x1)
+        let xy00 = (p0 + y) & 0xFF
+        let xy10 = (p1 + y) & 0xFF
+        let xy01 = (p0 + y + 1) & 0xFF
+        let xy11 = (p1 + y + 1) & 0xFF
+        let a = perm_at(rec, xy00)
+        let b = perm_at(rec, xy10)
+        let c = perm_at(rec, xy01)
+        let d = perm_at(rec, xy11)
+
+        let g20 = (perm_at(rec, (a + z) & 0xFF) & 15) << 2
+        let g21 = (perm_at(rec, (b + z) & 0xFF) & 15) << 2
+        let g22 = (perm_at(rec, (c + z) & 0xFF) & 15) << 2
+        let g23 = (perm_at(rec, (d + z) & 0xFF) & 15) << 2
+        let g24 = (perm_at(rec, (a + z + 1) & 0xFF) & 15) << 2
+        let g25 = (perm_at(rec, (b + z + 1) & 0xFF) & 15) << 2
+        let g26 = (perm_at(rec, (c + z + 1) & 0xFF) & 15) << 2
+        let g27 = (perm_at(rec, (d + z + 1) & 0xFF) & 15) << 2
+
+        let xr1 = xr - 1.0
+        let yr1 = yr - 1.0
+        let zr1 = zr - 1.0
+        let i20 = usize.wrap(g20)
+        let i21 = usize.wrap(g21)
+        let i22 = usize.wrap(g22)
+        let i23 = usize.wrap(g23)
+        let i24 = usize.wrap(g24)
+        let i25 = usize.wrap(g25)
+        let i26 = usize.wrap(g26)
+        let i27 = usize.wrap(g27)
+
+        let v87 = (GRAD[i20] * xr + GRAD[i20 + 1] * yr) + GRAD[i20 + 2] * zr
+        let v88 = (GRAD[i21] * xr1 + GRAD[i21 + 1] * yr) + GRAD[i21 + 2] * zr
+        let v89 = (GRAD[i22] * xr + GRAD[i22 + 1] * yr1) + GRAD[i22 + 2] * zr
+        let v90 = (GRAD[i23] * xr1 + GRAD[i23 + 1] * yr1) + GRAD[i23 + 2] * zr
+        let v91 = (GRAD[i24] * xr + GRAD[i24 + 1] * yr) + GRAD[i24 + 2] * zr1
+        let v92 = (GRAD[i25] * xr1 + GRAD[i25 + 1] * yr) + GRAD[i25 + 2] * zr1
+        let v93 = (GRAD[i26] * xr + GRAD[i26 + 1] * yr1) + GRAD[i26 + 2] * zr1
+        let v94 = (GRAD[i27] * xr1 + GRAD[i27 + 1] * yr1) + GRAD[i27 + 2] * zr1
+
+        let v95 = xr * 6.0 - 15.0
+        let v96 = yr_original * 6.0 - 15.0
+        let v97 = zr * 6.0 - 15.0
+        let v98 = xr * v95 + 10.0
+        let v99 = yr_original * v96 + 10.0
+        let v100 = zr * v97 + 10.0
+        let v101 = xr * xr * xr * v98
+        let v102 = yr_original * yr_original * yr_original * v99
+        let v103 = zr * zr * zr * v100
+
+        let v113 = v87 + v101 * (v88 - v87)
+        let v114 = v93 + v101 * (v94 - v93)
+        let v115 = v91 + v101 * (v92 - v91)
+        let v116 = v89 + v101 * (v90 - v89)
+        let v117 = v114 - v115
+        let v118 = v102 * (v116 - v113)
+        let v119 = v102 * v117
+        let v120 = v113 + v118
+        let v121 = v115 + v119
+        return v120 + (v103 * (v121 - v120))
+    }
+}
+
+/// ImprovedNoise.noise(x, y, z, 0.0, 0.0): no y fudge for the common NormalNoise path.
+unsafe fn improved_noise(rec: *const u8, x0: f64, y0: f64, z0: f64) -> f64 {
+    return unsafe {
+        let x = x0 + read_f64(rec, 24)
+        let y = y0 + read_f64(rec, 32)
+        let z = z0 + read_f64(rec, 40)
+        let xf = x.floor()
+        let yf = y.floor()
+        let zf = z.floor()
+        let xr = x - xf
+        let yr = y - yf
+        let zr = z - zf
+        return sample_and_lerp(rec, i32.saturate(xf), i32.saturate(yf), i32.saturate(zf), xr, yr, zr, yr)
+    }
+}
+
+unsafe fn perlin_sum(desc: *const u8, base_offset: usize, count: u32,
+                     x: f64, y: f64, z: f64) -> f64 {
+    return unsafe {
+        var sum = 0.0
+        var rec_off = base_offset
+        var i = 0u32
+        while i < count {
+            let amp = read_f64(desc, rec_off + 8)
+            if amp != 0.0 {
+                let factor = read_f64(desc, rec_off)
+                let value_factor = read_f64(desc, rec_off + 16)
+                let rec = desc.add(rec_off)
+                let g = improved_noise(rec, wrap_value(x * factor), wrap_value(y * factor), wrap_value(z * factor))
+                sum += amp * g * value_factor
+            }
+            rec_off += RECORD_BYTES
+            i += 1
+        }
+        return sum
+    }
+}
+
+/// NormalNoise.getValue(x, y, z): two PerlinNoise sums (second at INPUT_FACTOR) times valueFactor.
+unsafe fn normal_noise_value(desc: *const u8, x: f64, y: f64, z: f64) -> f64 {
+    return unsafe {
+        let first_count = read_u32(desc, 0)
+        let second_count = read_u32(desc, 4)
+        let value_factor = read_f64(desc, 8)
+        let first = perlin_sum(desc, RECORDS_OFFSET, first_count, x, y, z)
+        let second_base = RECORDS_OFFSET + usize(first_count) * RECORD_BYTES
+        let x2 = x * INPUT_FACTOR
+        let y2 = y * INPUT_FACTOR
+        let z2 = z * INPUT_FACTOR
+        let second = perlin_sum(desc, second_base, second_count, x2, y2, z2)
+        return (first + second) * value_factor
+    }
+}
+
+/// Single-point NormalNoise.getValue, used by the Java parity tests and rare callers.
+@export_c("cw_normal_noise_get")
+pub fn normal_noise_get(desc: *const u8, x: f64, y: f64, z: f64) -> f64 {
+    return unsafe { normal_noise_value(desc, x, y, z) }
+}
+
+/// Batch grid: out[iy * nx * nz + ix * nz + iz] = NormalNoise.getValue(
+/// x0 + ix*dx, y0 + iy*dy, z0 + iz*dz). One call per NoiseChunk slice or cell.
+@export_c("cw_normal_noise_grid")
+pub fn normal_noise_grid(desc: *const u8,
+                         x0: f64, y0: f64, z0: f64,
+                         dx: f64, dy: f64, dz: f64,
+                         nx: u32, ny: u32, nz: u32,
+                         out: *f64) -> i32 {
+    return unsafe {
+        var index = 0usize
+        var iy = 0u32
+        while iy < ny {
+            let y = y0 + f64(iy) * dy
+            var ix = 0u32
+            while ix < nx {
+                let x = x0 + f64(ix) * dx
+                var iz = 0u32
+                while iz < nz {
+                    let z = z0 + f64(iz) * dz
+                    out.add(index).write(normal_noise_value(desc, x, y, z))
+                    index += 1
+                    iz += 1
+                }
+                ix += 1
+            }
+            iy += 1
+        }
+        return 0
+    }
+}
