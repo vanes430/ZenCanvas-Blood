@@ -175,6 +175,7 @@ public final class RegionStreamNative {
         if (!AVAILABLE) {
             throw new IOException("Blood B_LINEAR native region backend is unavailable: " + STATUS);
         }
+        requireLinearHeader(path);
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment p = arena.allocateFrom(path.toAbsolutePath().toString());
             MemorySegment f = arena.allocateFrom(folder.toAbsolutePath().toString());
@@ -189,6 +190,38 @@ public final class RegionStreamNative {
             }
             throw new IOException("native region open failed for " + path, t);
         }
+    }
+
+    /**
+     * Reject non-empty region files that are not B_LINEAR before handing them to the native
+     * engine. Older debug runs with the Java fallback could leave Anvil data under a
+     * .b_linear name; fail with a clear upgrade error instead of a generic open failure.
+     */
+    private static void requireLinearHeader(final Path path) throws IOException {
+        if (!Files.isRegularFile(path)) {
+            return;
+        }
+        final long size = Files.size(path);
+        if (size == 0L) {
+            return;
+        }
+        if (size < 4L) {
+            throw legacyRegionError(path);
+        }
+        final byte[] magic = new byte[4];
+        try (InputStream in = Files.newInputStream(path)) {
+            int read = in.readNBytes(magic, 0, 4);
+            if (read == 4 && magic[0] == 'B' && magic[1] == 'L' && magic[2] == 'I' && magic[3] == 'N') {
+                return;
+            }
+        }
+        throw legacyRegionError(path);
+    }
+
+    private static IOException legacyRegionError(final Path path) {
+        return new IOException("Region file " + path + " is not a Blood B_LINEAR file (missing BLIN header). "
+            + "It may contain legacy Anvil data from an older Java-fallback run; this build does not convert region files. "
+            + "Restore a B_LINEAR backup or regenerate the world/region before starting.");
     }
 
     public static ChunkData read(final long handle, final int chunkX, final int chunkZ) throws IOException {
