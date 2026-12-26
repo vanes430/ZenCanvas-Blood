@@ -1,39 +1,40 @@
 # ZenCanvas-Blood
 
-Fork ZenCanvas (CanvasMC 26.1.2) dengan **native stream layer ditulis di Blood** (bukan C).
-JVM bersifat format-blind: Blood yang mengatur region storage, kompresi, dan evaluator noise native.
+A fork of ZenCanvas (CanvasMC 26.1.2) whose **native stream layer is written in Blood** (not C).
+The server JVM is format-blind: Blood owns region storage, compression, and the native noise
+evaluator.
 
-## Info Proyek
+## Project Info
 
 - **Native Blood library** (`native/`, package `zencanvas.blood.native`):
   - zlib-wrapped deflate via `std.compress.deflate`
-  - native noise & density-slice tape evaluator, **22.496 bit-exact** vs Java
-  - native region: Anvil engine + **B_LINEAR** (hardcoded; tanpa flag format)
-- **B_LINEAR storage**: `r.X.Z.b_linear`, bucket 16×64, kompresi Zstd via Blood
-  `std.compress.zstd`, payload raw NBT di-stage lewat `.b_linear.swp`, auto-compaction saat close.
-- **Chunk-load optimization**: single-pass block counting, palette remap cache, fast chunk read
+  - native noise and density-slice tape evaluator, **22,496 bit-exact** comparisons vs Java
+  - native region backends: Anvil engine and **B_LINEAR** (hardcoded; no format flag)
+- **B_LINEAR storage**: `r.X.Z.b_linear`, 16×64 chunk buckets, Zstd compression via Blood
+  `std.compress.zstd`, raw NBT payloads staged through `.b_linear.swp`, auto-compaction on close.
+- **Chunk-load optimizations**: single-pass block counting, palette remap cache, fast chunk-read
   stream, zero-copy zlib ABI slices, FFM scratch cleanup.
-- **Base: Minecraft 26.1.2** (jangan port API 26.4 atau format Linear legacy).
+- **Base: Minecraft 26.1.2** (do not port 26.4-only APIs or legacy Linear formats).
 
-### Benchmark (Chunky radius 2000 = 63.001 chunk)
+### Benchmark (Chunky radius 2000 = 63,001 chunks)
 
-Resep sama kedua sisi: Amazon Corretto 25.0.5.1, 16-core EPYC 9354, 31 GB RAM, AFFINITY scheduler,
-`-Xms4G -Xmx4G -XX:+AlwaysPreTouch -XX:+UseParallelGC`, `--add-modules=jdk.incubator.vector`,
-`-DCanvas.AggressiveChunkSystem=true`, polling RCON 0,2 s.
+Same recipe for both sides: Amazon Corretto 25.0.5.1, 16-core EPYC 9354, 31 GB RAM, AFFINITY
+scheduler, `-Xms4G -Xmx4G -XX:+AlwaysPreTouch -XX:+UseParallelGC`,
+`--add-modules=jdk.incubator.vector`, `-DCanvas.AggressiveChunkSystem=true`, RCON polling 0.2 s.
 
-| Metrik | Original 26.1.2 | ZenCanvas-Blood B_LINEAR | Hasil |
+| Metric | Original 26.1.2 | ZenCanvas-Blood B_LINEAR | Result |
 |---|---:|---:|---|
-| Fresh — wall | 146,20 s | **140,01 s** | Blood lebih cepat 6,19 s |
-| Fresh — CPS wall | 430,9 | **450,0** | Blood unggul 19,1 CPS |
-| Ukuran fresh | 580,9 MB | **391,5 MB** | Blood lebih hemat 189,4 MB |
-| Force-load — wall | 17,13 s | **14,67 s** | Blood lebih cepat 2,46 s |
-| Force-load — CPS wall | 3.677 | **4.294** | Blood unggul 617 CPS |
-| Error | 0 | 0 | Keduanya tanpa error |
+| Fresh — wall | 146.20 s | **140.01 s** | Blood faster by 6.19 s |
+| Fresh — wall CPS | 430.9 | **450.0** | Blood ahead by 19.1 CPS |
+| Fresh region size | 580.9 MB | **391.5 MB** | Blood saves 189.4 MB |
+| Force-load — wall | 17.13 s | **14.67 s** | Blood faster by 2.46 s |
+| Force-load — wall CPS | 3,677 | **4,294** | Blood ahead by 617 CPS |
+| Errors | 0 | 0 | None on both sides |
 
 ### Build & Run
 
-Butuh **Blood 0.0.23+** (`https://github.com/anomalyco/blood`, default `~/.blood/bin/blood` atau
-`BLOOD_BIN`), **Clang 16+**, dan `lld`.
+Requires **Blood 0.0.23+** (`https://github.com/anomalyco/blood`, default `~/.blood/bin/blood` or
+`BLOOD_BIN`), **Clang 16+**, and `lld`.
 
 ```bash
 ./gradlew applyAllPatches
@@ -49,17 +50,17 @@ Butuh **Blood 0.0.23+** (`https://github.com/anomalyco/blood`, default `~/.blood
   -jar server.jar --nogui
 ```
 
-Build native saja: `bash native/build.sh /tmp/canvas-native`. Detail layer native ada di
-`native/README.md`; smoke test ada di `native/smoke/` (`NativeZlibSmoke`, `RegionStreamSmoke`,
+Native build only: `bash native/build.sh /tmp/canvas-native`. See `native/README.md` for the native
+layer and `native/smoke/` for the smoke tests (`NativeZlibSmoke`, `RegionStreamSmoke`,
 `NoiseParitySmoke`).
 
-**Catatan storage:** ZenCanvas-Blood memakai **B_LINEAR** hardcoded; world `.mca` lama tidak
-dikonversi dan tidak dibaca pada mode ini (backup dulu). Shutdown bersih melakukan flush dan
-compaction; crash dapat kehilangan write swap yang belum di-flush. Toggle native stream
-(`-Dcanvas.stream.native`, `-Dcanvas.stream.noise`, `-Dcanvas.stream.region`) tetap ada untuk
-fallback/debug; pemilihan format B_LINEAR tidak memakai flag.
+**Storage note:** ZenCanvas-Blood hardcodes **B_LINEAR**; old `.mca` worlds are not converted or
+read in this mode (back them up first). A clean shutdown flushes and compacts; an unclean crash may
+lose buffered swap writes. Native stream toggles (`-Dcanvas.stream.native`,
+`-Dcanvas.stream.noise`, `-Dcanvas.stream.region`) remain for fallback/debug; B_LINEAR format
+selection has no flag.
 
-**Lisensi:** mengikuti upstream **GNU GPL-3.0**; Blood MIT. Detail provenance ada di
+**License:** follows upstream **GNU GPL-3.0**; Blood is MIT. Provenance details are in
 `native/README.md`.
 
 ---
