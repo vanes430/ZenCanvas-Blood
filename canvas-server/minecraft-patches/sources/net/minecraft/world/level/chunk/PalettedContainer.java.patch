@@ -90,3 +90,35 @@
              this.addPresetValues(); // Paper - Anti-Xray - Add preset values (inefficient, but this isn't used by the server)
              this.updateData(this.data); // Paper - optimise palette reads
          } finally {
+@@ -374,20 +_,21 @@
+         int[] buffer = new int[storage.getSize()];
+         storage.unpack(buffer);
+         PaletteResize<T> dummyResizer = PaletteResize.noResizeExpected();
+-        int lastReadId = -1;
+-        int lastWrittenId = -1;
+-
++        // Canvas start - cache old->new ids per palette entry; first-occurrence order is unchanged
++        final int oldSize = oldPalette.getSize();
++        final int[] remap = new int[oldSize];
++        java.util.Arrays.fill(remap, -1);
+         for (int index = 0; index < buffer.length; index++) {
+-            int id = buffer[index];
+-            if (id != lastReadId) {
+-                lastReadId = id;
+-                lastWrittenId = newPalette.idFor(oldPalette.valueFor(id), dummyResizer);
++            final int id = buffer[index];
++            int mapped = remap[id];
++            if (mapped < 0) {
++                mapped = newPalette.idFor(oldPalette.valueFor(id), dummyResizer);
++                remap[id] = mapped;
+             }
+-
+-            buffer[index] = lastWrittenId;
++            buffer[index] = mapped;
+         }
+-
+         return buffer;
++        // Canvas end - cache old->new ids per palette entry; first-occurrence order is unchanged
+     }
+ 
+     @Override
