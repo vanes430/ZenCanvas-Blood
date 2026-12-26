@@ -26,7 +26,6 @@ public final class RegionStreamNative {
     public static final int ABI_VERSION = 1;
     public static final String PROPERTY = "canvas.stream.region";
     public static final String LIBRARY_PROPERTY = "canvas.stream.library";
-    public static final String FORMAT_PROPERTY = "canvas.region.format";
 
     public static final int OK = 0;
     public static final int ERR_IO = -2;
@@ -70,13 +69,9 @@ public final class RegionStreamNative {
         String status = "disabled";
         MethodHandle open = null, get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null, openLinear = null;
         try {
-            String format = System.getProperty(FORMAT_PROPERTY, "anvil").trim().toLowerCase(Locale.ROOT);
-            boolean wantLinear = "b_linear".equals(format) || "blinear".equals(format);
-            boolean formatAnvil = "anvil".equals(format) || "mca".equals(format);
+            final boolean wantLinear = true;
             String mode = System.getProperty(PROPERTY, "auto").trim().toLowerCase(Locale.ROOT);
-            if (!wantLinear && !formatAnvil) {
-                status = "unknown -D" + FORMAT_PROPERTY + " value '" + format + "'";
-            } else if ("off".equals(mode) || "false".equals(mode) || "0".equals(mode)) {
+            if ("off".equals(mode) || "false".equals(mode) || "0".equals(mode)) {
                 status = "disabled by -D" + PROPERTY + "=off";
             } else if (!"auto".equals(mode) && !"on".equals(mode) && !"true".equals(mode) && !"1".equals(mode)) {
                 status = "unknown -D" + PROPERTY + " value '" + mode + "'";
@@ -217,9 +212,7 @@ public final class RegionStreamNative {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment p = arena.allocateFrom(path.toAbsolutePath().toString());
             MemorySegment f = arena.allocateFrom(folder.toAbsolutePath().toString());
-            long handle = LINEAR
-                ? (long) OPEN_LINEAR.invokeExact(p, f, sync ? 1 : 0, versionId)
-                : (long) OPEN.invokeExact(p, f, sync ? 1 : 0, versionId);
+            long handle = (long) OPEN_LINEAR.invokeExact(p, f, sync ? 1 : 0, versionId);
             if (handle == 0L) {
                 throw new IOException("native region open failed for " + path);
             }

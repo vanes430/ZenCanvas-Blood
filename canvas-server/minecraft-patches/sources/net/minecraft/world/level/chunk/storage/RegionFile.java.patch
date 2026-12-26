@@ -1,11 +1,10 @@
 --- a/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/net/minecraft/world/level/chunk/storage/RegionFile.java
-@@ -45,6 +_,8 @@
+@@ -45,6 +_,7 @@
      private final IntBuffer timestamps;
      @VisibleForTesting
      protected final RegionBitmap usedSectors = new RegionBitmap();
 +    private long canvas$nativeHandle; // Canvas - native region streaming
-+    private boolean canvas$linear; // Canvas - opt-in Blood-native B_LINEAR format
  
      // Paper start - Attempt to recalculate regionfile header if it is corrupt
      private static long roundToSectors(long bytes) {
@@ -21,7 +20,18 @@
          if (!this.canRecalcHeader) {
              return false;
          }
-@@ -437,6 +_,15 @@
+@@ -409,7 +_,9 @@
+         final RegionFile.ChunkBuffer buffer = ((RegionFile)(Object)this).new ChunkBuffer(pos);
+         ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemChunkBuffer)buffer).moonrise$setWriteOnClose(false);
+ 
+-        final DataOutputStream out = new DataOutputStream(this.version.wrap(buffer));
++        // Canvas start - B_LINEAR stores raw NBT (bucket Zstd compression happens in Blood)
++        final DataOutputStream out = new DataOutputStream(buffer);
++        // Canvas end - B_LINEAR raw NBT write path
+ 
+         return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData(
+             data, ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
+@@ -437,6 +_,14 @@
          this.offsets.limit(1024);
          this.header.position(4096);
          this.timestamps = this.header.asIntBuffer();
@@ -30,14 +40,13 @@
 +            this.usedSectors.force(0, 2);
 +            this.file = null;
 +            this.canvas$nativeHandle = io.canvasmc.canvas.stream.RegionStreamNative.open(path, externalFileDir, sync, version.getId());
-+            this.canvas$linear = io.canvasmc.canvas.stream.RegionStreamNative.isLinear();
 +            return;
 +        }
 +        // Canvas end - native region streaming
          if (sync) {
              this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.DSYNC);
          } else {
-@@ -563,6 +_,35 @@
+@@ -563,6 +_,19 @@
      }
  
      public synchronized @Nullable DataInputStream getChunkDataInputStream(final ChunkPos pos) throws IOException {
@@ -49,25 +58,9 @@
 +                return null;
 +            }
 +            // Canvas start - B_LINEAR stores raw NBT (Zstd-compressed in the Blood bucket master)
-+            if (this.canvas$linear) {
-+                JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, RegionFileVersion.VERSION_NONE, data.payload().length);
-+                return new DataInputStream(new java.io.ByteArrayInputStream(data.payload()));
-+            }
++            JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, RegionFileVersion.VERSION_NONE, data.payload().length);
++            return new DataInputStream(new java.io.ByteArrayInputStream(data.payload()));
 +            // Canvas end - B_LINEAR raw NBT path
-+            final RegionFileVersion version = RegionFileVersion.fromId(data.versionId());
-+            if (version == RegionFileVersion.VERSION_CUSTOM) {
-+                LOGGER.error("Unrecognized custom compression for chunk {} in {}", pos, this.path);
-+                return null;
-+            }
-+            if (version == null) {
-+                LOGGER.error("Chunk {} has invalid chunk stream version {}", pos, data.versionId());
-+                return null;
-+            }
-+            JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, version, data.payload().length);
-+            final DataInputStream in = new DataInputStream(version.wrap(new java.io.ByteArrayInputStream(data.payload())));
-+            return data.external()
-+                ? new ca.spottedleaf.moonrise.patches.chunk_system.util.stream.ExternalChunkStreamMarker(in)
-+                : in;
 +        }
 +        // Canvas end - native region streaming
          int offset = this.getOffset(pos);
@@ -85,16 +78,14 @@
          int offset = this.getOffset(pos);
          if (offset == 0) {
              return false;
-@@ -770,14 +_,31 @@
+@@ -770,14 +_,28 @@
      }
  
      public DataOutputStream getChunkDataOutputStream(final ChunkPos pos) throws IOException {
+-        return new DataOutputStream(this.version.wrap(new RegionFile.ChunkBuffer(pos)));
 +        // Canvas start - B_LINEAR compresses raw NBT in the Blood bucket master
-+        if (this.canvas$linear) {
-+            return new DataOutputStream(new RegionFile.ChunkBuffer(pos));
-+        }
++        return new DataOutputStream(new RegionFile.ChunkBuffer(pos));
 +        // Canvas end - B_LINEAR raw NBT path
-         return new DataOutputStream(this.version.wrap(new RegionFile.ChunkBuffer(pos)));
      }
  
      public void flush() throws IOException {

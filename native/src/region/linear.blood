@@ -38,8 +38,12 @@ priv struct LinearRegion {
     slot_len: [u32; 1024],
     slot_ver: [u8; 1024],
     slot_off: [u64; 1024],
+    in_swap: [u8; 1024],
     data: std.bytes.Bytes,
     file_size: u64,
+    swap_fd: i32,
+    swap_path: str,
+    swap_size: u64,
 }
 
 priv fn linear_le32(buf: [u8], at: u64) -> u32 {
@@ -129,6 +133,14 @@ priv fn open_linear(
         }
     }
 
+    // Swap file holds raw payloads for writes made in this session (fast append + direct pread).
+    let swap_path: str = "${path}.swp"
+    unlink_quiet(swap_path)
+    let swap_fd: i32 = open_region_fd(swap_path, false)
+    if swap_fd < 0i32 {
+        let _ = close_fd(fd)
+        return .None
+    }
     let state = LinearRegion {
         fd,
         sync,
@@ -143,8 +155,12 @@ priv fn open_linear(
         slot_len: [0u32; 1024],
         slot_ver: [0u8; 1024],
         slot_off: [0u64; 1024],
+        in_swap: [0u8; 1024],
         data: std.bytes.Bytes.new(),
         file_size,
+        swap_fd,
+        swap_path,
+        swap_size: 0u64,
     }
     .Some(move state)
 }
@@ -218,12 +234,13 @@ priv fn linear_ensure_loaded(mut r: LinearRegion, bucket: u32) -> i32 needs { st
     let slot: u64 = 0u64
     while slot < LINEAR_SLOTS_PER_BUCKET {
         let ln: u32 = slens[slot]
+        let idx: u64 = bi * LINEAR_SLOTS_PER_BUCKET + slot
+        r.in_swap[idx] = 0u8
         if ln != 0u32 {
             let ln64: u64 = ln.to_u64()
             let pool_off: u64 = r.data.len()
             let src_off: u64 = soffs[slot]
             r.data.push_bytes(raw_view[src_off..src_off + ln64])
-            let idx: u64 = bi * LINEAR_SLOTS_PER_BUCKET + slot
             r.slot_off[idx] = pool_off
             r.slot_len[idx] = ln
             r.slot_ver[idx] = svers[slot]
@@ -235,7 +252,8 @@ priv fn linear_ensure_loaded(mut r: LinearRegion, bucket: u32) -> i32 needs { st
 }
 
 /// Serializes one bucket's live slots into its raw (uncompressed) byte layout.
-priv fn linear_serialize_bucket(r: LinearRegion, bucket: u64) -> std.bytes.Bytes {
+/// Swapped slots are read directly from the swap file into the raw buffer.
+priv fn linear_serialize_bucket(mut r: LinearRegion, bucket: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
     let total: u64 = 0u64
     let s: u64 = 0u64
     while s < LINEAR_SLOTS_PER_BUCKET {
@@ -260,11 +278,24 @@ priv fn linear_serialize_bucket(r: LinearRegion, bucket: u64) -> std.bytes.Bytes
         if ln != 0u32 {
             let ln64: u64 = ln.to_u64()
             let off: u64 = r.slot_off[idx]
-            raw.push_bytes(r.data.view_of()[off..off + ln64])
+            if r.in_swap[idx] != 0u8 {
+                let start: u64 = raw.len()
+                raw.resize(start + ln64, 0u8)
+                let dst: [u8] = raw.slice_mut(start, start + ln64)
+                let got: u64 = try {
+                    pread_slice(r.swap_fd, mut dst, off)?
+                } catch {
+                    std.os.Errno { .. } => return .None,
+                }
+                if got != ln64 { return .None }
+            } else {
+                if off > r.data.len() || ln64 > r.data.len() - off { return .None }
+                raw.push_bytes(r.data.view_of()[off..off + ln64])
+            }
         }
         s += 1u64
     }
-    raw
+    .Some(move raw)
 }
 
 /// Flushes every dirty bucket (append blob, then rewrite its header entry) and fsyncs.
@@ -272,7 +303,11 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.os.Libc, Reg
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
-            let raw: std.bytes.Bytes = linear_serialize_bucket(r, b)
+            let raw_opt: Option<std.bytes.Bytes> = linear_serialize_bucket(mut r, b)
+            let raw: std.bytes.Bytes = match raw_opt {
+                .Some(v) => v,
+                .None => return CS_ERR_IO,
+            }
             let raw_len: u64 = raw.len()
             if raw_len > 0xFFFF_FFFFu64 { return CS_ERR_IO }
             let comp: Vec<u8> = std.compress.zstd.compress(raw.view_of())
@@ -310,13 +345,79 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.os.Libc, Reg
     CS_OK
 }
 
-/// Flushes, fsyncs and closes the file. Does not retire the hot box (the caller does).
+/// Rewrites the master with only the live bucket blobs when append-only flushes left
+/// significant dead space. Closes the old master fd and renames the compact temp over it.
+priv fn linear_compact_locked(mut r: LinearRegion) -> bool needs { std.os.Libc, RegionSys } {
+    let tmp_path: str = "${r.path}.tmp"
+    unlink_quiet(tmp_path)
+    let tfd: i32 = open_region_fd(tmp_path, false)
+    if tfd < 0i32 { return false }
+    let hdr: [u8; 512] = [0u8; 512]
+    linear_put_le32(mut hdr, 0u64, LINEAR_MAGIC)
+    linear_put_le32(mut hdr, 4u64, LINEAR_VERSION)
+    let new_offsets: [u64; 16] = [0u64; 16]
+    let new_off: u64 = LINEAR_HEADER_BYTES
+    let b: u64 = 0u64
+    while b < LINEAR_BUCKETS {
+        let cl: u64 = r.comp_lens[b].to_u64()
+        if cl > 0u64 {
+            let comp: std.bytes.Bytes = std.bytes.Bytes.zeroed(cl)
+            let cbuf: [u8] = comp.slice_mut(0u64, cl)
+            let got: u64 = try { pread_slice(r.fd, mut cbuf, r.offsets[b])? } catch { std.os.Errno { .. } => 0u64 }
+            if got != cl {
+                let _ = close_fd(tfd); unlink_quiet(tmp_path); return false
+            }
+            let wok: bool = try { pwrite_slice(tfd, cbuf, new_off)?; true } catch { std.os.Errno { .. } => false }
+            if !wok {
+                let _ = close_fd(tfd); unlink_quiet(tmp_path); return false
+            }
+            new_offsets[b] = new_off
+            new_off += cl
+            let base: u64 = 16u64 + b * 16u64
+            linear_put_le64(mut hdr, base, new_offsets[b])
+            linear_put_le32(mut hdr, base + 8u64, r.comp_lens[b])
+            linear_put_le32(mut hdr, base + 12u64, r.raw_lens[b])
+        }
+        b += 1u64
+    }
+    let hok: bool = try { pwrite_slice(tfd, hdr, 0u64)?; true } catch { std.os.Errno { .. } => false }
+    if !hok || !fsync_fd(tfd) {
+        let _ = close_fd(tfd); unlink_quiet(tmp_path); return false
+    }
+    let _ = close_fd(tfd)
+    let _ = close_fd(r.fd)
+    r.fd = -1i32
+    if !rename_path(tmp_path, r.path) {
+        unlink_quiet(tmp_path); return false
+    }
+    r.offsets = new_offsets
+    r.file_size = new_off
+    true
+}
+
+/// Flushes, compacts dead bucket blobs if needed, fsyncs and closes the file.
+/// Does not retire the hot box (the caller does).
 priv fn close_linear(mut r: LinearRegion) -> i32 needs { std.os.Libc, RegionSys } {
     let rc: i32 = linear_flush_locked(mut r)
+    let live: u64 = LINEAR_HEADER_BYTES
+    let b: u64 = 0u64
+    while b < LINEAR_BUCKETS {
+        live += r.comp_lens[b].to_u64()
+        b += 1u64
+    }
+    // Fresh files have no dead blobs; force-load/save cycles do, so compact before close.
+    if rc == CS_OK && r.fd >= 0i32 && r.file_size > live + live / 4u64 + 1_048_576u64 {
+        let _ = linear_compact_locked(mut r)
+    }
     if r.fd >= 0i32 {
         if !fsync_fd(r.fd) { rc = CS_ERR_IO }
         if !close_fd(r.fd) { rc = CS_ERR_IO }
     }
+    if r.swap_fd >= 0i32 {
+        let _ = close_fd(r.swap_fd)
+        r.swap_fd = -1i32
+    }
+    unlink_quiet(r.swap_path)
     rc
 }
 
@@ -334,19 +435,22 @@ priv fn put_linear_locked(
     let bucket: u32 = idx32 >> 6u32
     let rc: i32 = linear_ensure_loaded(mut r, bucket)
     if rc != CS_OK { return rc }
-    let start: u64 = r.data.len()
-    r.data.resize(start + payload_len, 0u8)
-    if payload_len > 0u64 {
-        let dst: [u8] = r.data.slice_mut(start, start + payload_len)
-        let i: u64 = 0u64
-        while i < payload_len {
-            dst[i] = data.read_at(5u64 + i)
-            i += 1u64
-        }
+    if payload_len == 0u64 {
+        r.slot_len[idx] = 0u32
+        r.slot_ver[idx] = 0u8
+        r.in_swap[idx] = 0u8
+        r.dirty[bucket.to_u64()] = 1u8
+        return CS_OK
     }
-    r.slot_off[idx] = start
+    let off: u64 = r.swap_size
+    if !pwrite_raw_full(r.swap_fd, data.byte_add(5u64), payload_len, off) {
+        return CS_ERR_IO
+    }
+    r.swap_size = off + payload_len
+    r.slot_off[idx] = off
     r.slot_len[idx] = payload_len.to_u32()
     r.slot_ver[idx] = data.read_at(4u64)
+    r.in_swap[idx] = 1u8
     r.dirty[bucket.to_u64()] = 1u8
     CS_OK
 }
@@ -360,6 +464,7 @@ priv fn clear_linear_locked(mut r: LinearRegion, x: i32, z: i32) -> i32 needs { 
     if r.slot_len[idx] != 0u32 {
         r.slot_len[idx] = 0u32
         r.slot_ver[idx] = 0u8
+        r.in_swap[idx] = 0u8
         r.dirty[bucket.to_u64()] = 1u8
     }
     CS_OK
@@ -383,13 +488,22 @@ priv fn read_chunk_linear_locked(
     let need: u64 = r.slot_len[idx].to_u64()
     if need == 0u64 { return CS_ERR_NOT_FOUND }
     let off: u64 = r.slot_off[idx]
-    if off > r.data.len() || need > r.data.len() - off { return CS_ERR_CORRUPT }
+    if r.in_swap[idx] != 0u8 {
+        if off > r.swap_size || need > r.swap_size - off { return CS_ERR_CORRUPT }
+    } else if off > r.data.len() || need > r.data.len() - off {
+        return CS_ERR_CORRUPT
+    }
     out_len.write(need)
     if out_version is .Some(vp) { vp.write(r.slot_ver[idx]) }
     if out_external is .Some(ep) { ep.write(0i32) }
     match out {
         .Some(op) => {
             if out_cap < need { return CS_ERR_TOO_LARGE }
+            if r.in_swap[idx] != 0u8 {
+                if !pread_raw_full(r.swap_fd, op, need, off) { return CS_ERR_IO }
+                return CS_OK
+            }
+            if off > r.data.len() || need > r.data.len() - off { return CS_ERR_CORRUPT }
             let payload: [u8] = r.data.view_of()[off..off + need]
             let _ = RegionSys.copy_out(op, payload)
             CS_OK
