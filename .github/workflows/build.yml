@@ -75,7 +75,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld
-          curl -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          curl --retry 8 --retry-all-errors --retry-delay 5 -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
           sh /tmp/blood-install.sh --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
