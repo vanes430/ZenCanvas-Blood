@@ -28,3 +28,66 @@
  
          this.createRegionFile(key);
  
+@@ -430,13 +_,58 @@
+         // Paper start - rewrite chunk system
+         synchronized (this) {
+             final ExceptionCollector<IOException> exceptionCollector = new ExceptionCollector<>();
+-            for (final RegionFile regionFile : this.regionCache.values()) {
++            final RegionFile[] files = this.regionCache.values().toArray(new RegionFile[0]);
++            // Canvas start - close/compact independent region files in parallel on shutdown
++            if (files.length <= 1) {
++                for (final RegionFile regionFile : files) {
++                    try {
++                        regionFile.close();
++                    } catch (final IOException ex) {
++                        exceptionCollector.add(ex);
++                    }
++                }
++            } else {
++                final int threads = Math.min(8, files.length);
++                final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads, task -> {
++                    final Thread thread = new Thread(task, "RegionFileStorage-close");
++                    thread.setDaemon(true);
++                    return thread;
++                });
+                 try {
+-                    regionFile.close();
+-                } catch (final IOException ex) {
+-                    exceptionCollector.add(ex);
++                    final java.util.List<java.util.concurrent.Future<IOException>> futures = new java.util.ArrayList<>(files.length);
++                    for (final RegionFile regionFile : files) {
++                        futures.add(pool.submit(() -> {
++                            try {
++                                regionFile.close();
++                                return null;
++                            } catch (final IOException ex) {
++                                return ex;
++                            }
++                        }));
++                    }
++                    for (final java.util.concurrent.Future<IOException> future : futures) {
++                        try {
++                            final IOException ex = future.get();
++                            if (ex != null) {
++                                exceptionCollector.add(ex);
++                            }
++                        } catch (final java.util.concurrent.ExecutionException ex) {
++                            if (ex.getCause() instanceof IOException io) {
++                                exceptionCollector.add(io);
++                            } else {
++                                exceptionCollector.add(new IOException(ex.getCause()));
++                            }
++                        } catch (final InterruptedException ex) {
++                            Thread.currentThread().interrupt();
++                            exceptionCollector.add(new IOException("Interrupted while closing region files", ex));
++                            break;
++                        }
++                    }
++                } finally {
++                    pool.shutdownNow();
+                 }
+             }
++            // Canvas end - close/compact independent region files in parallel on shutdown
+             exceptionCollector.throwIfPresent();
+         }
+         // Paper end - rewrite chunk system
