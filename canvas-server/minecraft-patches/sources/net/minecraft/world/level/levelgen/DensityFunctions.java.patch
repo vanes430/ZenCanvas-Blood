@@ -1,0 +1,636 @@
+--- a/net/minecraft/world/level/levelgen/DensityFunctions.java
++++ b/net/minecraft/world/level/levelgen/DensityFunctions.java
+@@ -5,8 +_,12 @@
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
++import io.canvasmc.canvas.stream.NoiseNative;
+ import it.unimi.dsi.fastutil.doubles.Double2DoubleFunction;
++import java.util.ArrayList;
+ import java.util.Arrays;
++import java.util.HashMap;
++import java.util.IdentityHashMap;
+ import java.util.Optional;
+ import java.util.function.BiFunction;
+ import java.util.function.Function;
+@@ -24,7 +_,9 @@
+ import net.minecraft.util.VisibleForDebug;
+ import net.minecraft.world.level.dimension.DimensionType;
+ import net.minecraft.world.level.levelgen.synth.BlendedNoise;
++import net.minecraft.world.level.levelgen.synth.ImprovedNoise;
+ import net.minecraft.world.level.levelgen.synth.NormalNoise;
++import net.minecraft.world.level.levelgen.synth.PerlinNoise;
+ import net.minecraft.world.level.levelgen.synth.SimplexNoise;
+ import org.slf4j.Logger;
+ 
+@@ -776,7 +_,21 @@
+         }
+     }
+ 
++    // Canvas start - native noise tape support
++    interface MarkerVisitor extends DensityFunction.Visitor {
++        DensityFunction applyMarker(DensityFunction originalMarker, DensityFunction mappedMarker);
++    }
++    // Canvas end - native noise tape support
++
+     protected record Marker(@Override DensityFunctions.Marker.Type type, @Override DensityFunction wrapped) implements DensityFunctions.MarkerOrMarked {
++        // Canvas start - native noise tape support: preserve original markers for RandomState-level tape caching
++        @Override
++        public DensityFunction mapAll(final DensityFunction.Visitor visitor) {
++            DensityFunction mapped = new DensityFunctions.Marker(this.type(), this.wrapped().mapAll(visitor));
++            return visitor instanceof DensityFunctions.MarkerVisitor markerVisitor ? markerVisitor.applyMarker(this, mapped) : visitor.apply(mapped);
++        }
++        // Canvas end - native noise tape support
++
+         @Override
+         public double compute(final DensityFunction.FunctionContext context) {
+             return this.wrapped.compute(context);
+@@ -1455,4 +_,588 @@
+             return CODEC;
+         }
+     }
++
++    // Canvas start - native noise bank builder, density tape lowering and per-RandomState cache
++    private static final int CANVAS$NOISE_BANK_MAGIC = 0x424E5343;
++    private static final int CANVAS$NOISE_BANK_VERSION = 1;
++    private static final int CANVAS$WG_PROGRAM_MAGIC = 0x47575343;
++    private static final int CANVAS$WG_PROGRAM_VERSION = 1;
++
++    private static final int CANVAS$OP_CONST = 1;
++    private static final int CANVAS$OP_Y_CLAMPED_GRADIENT = 2;
++    private static final int CANVAS$OP_FLAT_CACHE = 3;
++    private static final int CANVAS$OP_ADD = 4;
++    private static final int CANVAS$OP_MUL = 5;
++    private static final int CANVAS$OP_MIN = 6;
++    private static final int CANVAS$OP_MAX = 7;
++    private static final int CANVAS$OP_MUL_IMM = 8;
++    private static final int CANVAS$OP_ADD_IMM = 9;
++    private static final int CANVAS$OP_CLAMP = 10;
++    private static final int CANVAS$OP_MAPPED = 11;
++    private static final int CANVAS$OP_RANGE_CHOICE = 12;
++    private static final int CANVAS$OP_NOISE = 13;
++    private static final int CANVAS$OP_WEIRD_SCALED = 14;
++    private static final int CANVAS$OP_BLENDED = 15;
++
++    private static final int CANVAS$MAP_ABS = 0;
++    private static final int CANVAS$MAP_SQUARE = 1;
++    private static final int CANVAS$MAP_CUBE = 2;
++    private static final int CANVAS$MAP_HALF_NEGATIVE = 3;
++    private static final int CANVAS$MAP_QUARTER_NEGATIVE = 4;
++    private static final int CANVAS$MAP_INVERT = 5;
++    private static final int CANVAS$MAP_SQUEEZE = 6;
++
++    private static final int CANVAS$RARITY_TYPE1 = 0;
++    private static final int CANVAS$RARITY_TYPE2 = 1;
++
++    private interface NoiseFlatCacheResolver {
++        int resolveFlatCache(DensityFunction function);
++    }
++
++    private static final class NoiseTape {
++        final byte[] blob;
++        final int flatCount;
++
++        private NoiseTape(final byte[] blob, final int flatCount) {
++            this.blob = blob;
++            this.flatCount = flatCount;
++        }
++    }
++
++    private static final class BlobKey {
++        private final byte[] blob;
++        private final int hash;
++
++        private BlobKey(final byte[] blob) {
++            this.blob = blob;
++            this.hash = Arrays.hashCode(blob);
++        }
++
++        @Override
++        public int hashCode() {
++            return this.hash;
++        }
++
++        @Override
++        public boolean equals(final Object obj) {
++            return obj instanceof BlobKey other && this.hash == other.hash && Arrays.equals(this.blob, other.blob);
++        }
++    }
++
++    private static final class BlobWriter {
++        private byte[] buf;
++        private int pos;
++
++        private BlobWriter(final int initialCapacity) {
++            this.buf = new byte[Math.max(16, initialCapacity)];
++        }
++
++        private void ensure(final int extra) {
++            int needed = this.pos + extra;
++            if (needed > this.buf.length) {
++                int newLength = Math.max(needed, this.buf.length * 2);
++                this.buf = Arrays.copyOf(this.buf, newLength);
++            }
++        }
++
++        void u8(final int value) {
++            this.ensure(1);
++            this.buf[this.pos++] = (byte) value;
++        }
++
++        void u32(final int value) {
++            this.ensure(4);
++            this.buf[this.pos++] = (byte) value;
++            this.buf[this.pos++] = (byte) (value >>> 8);
++            this.buf[this.pos++] = (byte) (value >>> 16);
++            this.buf[this.pos++] = (byte) (value >>> 24);
++        }
++
++        void i32(final int value) {
++            this.u32(value);
++        }
++
++        void f64(final double value) {
++            long bits = Double.doubleToRawLongBits(value);
++            this.ensure(8);
++            for (int i = 0; i < 8; i++) {
++                this.buf[this.pos++] = (byte) (bits >>> (8 * i));
++            }
++        }
++
++        void bytes(final byte[] data) {
++            this.ensure(data.length);
++            System.arraycopy(data, 0, this.buf, this.pos, data.length);
++            this.pos += data.length;
++        }
++
++        void raw(final byte[] data, final int length) {
++            this.ensure(length);
++            System.arraycopy(data, 0, this.buf, this.pos, length);
++            this.pos += length;
++        }
++
++        byte[] toByteArray() {
++            return Arrays.copyOf(this.buf, this.pos);
++        }
++    }
++
++    private static final class NoiseBankBuilder {
++        private final IdentityHashMap<NormalNoise, Integer> normalIds = new IdentityHashMap<>();
++        private final ArrayList<NormalNoise> normals = new ArrayList<>();
++        private final IdentityHashMap<BlendedNoise, Integer> blendedIds = new IdentityHashMap<>();
++        private final ArrayList<BlendedNoise> blended = new ArrayList<>();
++
++        private NoiseBankBuilder() {
++        }
++
++        static NoiseBankBuilder fromRouter(final NoiseRouter router) {
++            NoiseBankBuilder builder = new NoiseBankBuilder();
++            router.mapAll(new DensityFunction.Visitor() {
++                @Override
++                public DensityFunction apply(final DensityFunction input) {
++                    if (input instanceof BlendedNoise noise) {
++                        builder.addBlended(noise);
++                    }
++                    return input;
++                }
++
++                @Override
++                public DensityFunction.NoiseHolder visitNoise(final DensityFunction.NoiseHolder noise) {
++                    NormalNoise normal = noise.noise();
++                    if (normal != null) {
++                        builder.addNormal(normal);
++                    }
++                    return noise;
++                }
++            });
++            return builder;
++        }
++
++        private void addNormal(final NormalNoise noise) {
++            if (this.normalIds.containsKey(noise)) {
++                return;
++            }
++            if (!isValidPerlin(noise.canvas$first()) || !isValidPerlin(noise.canvas$second())) {
++                return;
++            }
++            this.normalIds.put(noise, this.normals.size());
++            this.normals.add(noise);
++        }
++
++        private void addBlended(final BlendedNoise noise) {
++            if (this.blendedIds.containsKey(noise)) {
++                return;
++            }
++            PerlinNoise min = noise.canvas$minLimitNoise();
++            PerlinNoise max = noise.canvas$maxLimitNoise();
++            PerlinNoise main = noise.canvas$mainNoise();
++            if (!isValidPerlin(min) || !isValidPerlin(max) || !isValidPerlin(main)) {
++                return;
++            }
++            if (min.canvas$noiseLevels().length < 16 || max.canvas$noiseLevels().length < 16 || main.canvas$noiseLevels().length < 8) {
++                return;
++            }
++            this.blendedIds.put(noise, this.blended.size());
++            this.blended.add(noise);
++        }
++
++        int normalId(final NormalNoise noise) {
++            Integer id = this.normalIds.get(noise);
++            return id == null ? -1 : id;
++        }
++
++        int blendedId(final BlendedNoise noise) {
++            Integer id = this.blendedIds.get(noise);
++            return id == null ? -1 : id;
++        }
++
++        byte[] serialize() {
++            BlobWriter writer = new BlobWriter(256);
++            writer.u32(CANVAS$NOISE_BANK_MAGIC);
++            writer.u32(CANVAS$NOISE_BANK_VERSION);
++            writer.u32(0); // improvedCount (raw batch helpers unused)
++            writer.u32(0); // perlinCount (raw batch helpers unused)
++            writer.u32(this.normals.size());
++            writer.u32(this.blended.size());
++            for (NormalNoise normal : this.normals) {
++                writer.f64(normal.canvas$valueFactor());
++                if (!writePerlin(writer, normal.canvas$first()) || !writePerlin(writer, normal.canvas$second())) {
++                    return null;
++                }
++            }
++            for (BlendedNoise noise : this.blended) {
++                writer.f64(noise.canvas$xzScale());
++                writer.f64(noise.canvas$yScale());
++                writer.f64(noise.canvas$xzFactor());
++                writer.f64(noise.canvas$yFactor());
++                writer.f64(noise.canvas$smearScaleMultiplier());
++                if (!writePerlin(writer, noise.canvas$minLimitNoise())
++                    || !writePerlin(writer, noise.canvas$maxLimitNoise())
++                    || !writePerlin(writer, noise.canvas$mainNoise())) {
++                    return null;
++                }
++            }
++            return writer.toByteArray();
++        }
++
++        private static boolean isValidPerlin(final PerlinNoise perlin) {
++            if (perlin == null) {
++                return false;
++            }
++            ImprovedNoise[] levels = perlin.canvas$noiseLevels();
++            double[] amplitudes = perlin.canvas$amplitudesArray();
++            return levels != null && amplitudes != null && levels.length == amplitudes.length;
++        }
++
++        private static boolean writePerlin(final BlobWriter writer, final PerlinNoise perlin) {
++            ImprovedNoise[] levels = perlin.canvas$noiseLevels();
++            double[] amplitudes = perlin.canvas$amplitudesArray();
++            if (levels == null || amplitudes == null || levels.length != amplitudes.length) {
++                return false;
++            }
++            writer.f64(perlin.canvas$lowestFreqInputFactor());
++            writer.f64(perlin.canvas$lowestFreqValueFactor());
++            writer.u32(levels.length);
++            for (int i = 0; i < levels.length; i++) {
++                writer.f64(amplitudes[i]);
++                ImprovedNoise noise = levels[i];
++                if (noise == null) {
++                    writer.u8(0);
++                } else {
++                    byte[] p = noise.canvas$p();
++                    if (p == null || p.length != 256) {
++                        return false;
++                    }
++                    writer.u8(1);
++                    writer.f64(noise.xo);
++                    writer.f64(noise.yo);
++                    writer.f64(noise.zo);
++                    writer.bytes(p);
++                }
++            }
++            return true;
++        }
++    }
++
++    private static final class TapeCompiler {
++        private final NoiseBankBuilder bank;
++        private final NoiseFlatCacheResolver resolver;
++        private final IdentityHashMap<DensityFunction, Integer> nodeIndex = new IdentityHashMap<>();
++        private final BlobWriter body = new BlobWriter(256);
++        private int nodeCount;
++        private int maxFlatIdx = -1;
++
++        private TapeCompiler(final NoiseBankBuilder bank, final NoiseFlatCacheResolver resolver) {
++            this.bank = bank;
++            this.resolver = resolver;
++        }
++
++        int lower(final DensityFunction function) {
++            if (function == null) {
++                return -1;
++            }
++            Integer existing = this.nodeIndex.get(function);
++            if (existing != null) {
++                return existing;
++            }
++            int index = this.emit(function);
++            if (index >= 0) {
++                this.nodeIndex.put(function, index);
++            }
++            return index;
++        }
++
++        private int emitConst(final double value) {
++            int index = this.nodeCount++;
++            this.body.u8(CANVAS$OP_CONST);
++            this.body.f64(value);
++            return index;
++        }
++
++        private int emitBinary(final int opcode, final DensityFunction left, final DensityFunction right) {
++            int a = this.lower(left);
++            if (a < 0) {
++                return -1;
++            }
++            int b = this.lower(right);
++            if (b < 0) {
++                return -1;
++            }
++            int index = this.nodeCount++;
++            this.body.u8(opcode);
++            this.body.u32(a);
++            this.body.u32(b);
++            return index;
++        }
++
++        private int emit(final DensityFunction function) {
++            if (function instanceof DensityFunctions.MarkerOrMarked marked) {
++                return switch (marked.type()) {
++                    case CacheOnce, Interpolated -> this.lower(marked.wrapped());
++                    case FlatCache -> {
++                        int slot = this.resolver.resolveFlatCache(function);
++                        if (slot < 0) {
++                            yield -1;
++                        }
++                        if (slot > this.maxFlatIdx) {
++                            this.maxFlatIdx = slot;
++                        }
++                        int index = this.nodeCount++;
++                        this.body.u8(CANVAS$OP_FLAT_CACHE);
++                        this.body.u32(slot);
++                        yield index;
++                    }
++                    case Cache2D, CacheAllInCell -> -1;
++                };
++            }
++            if (function instanceof DensityFunctions.Constant constant) {
++                return this.emitConst(constant.value());
++            }
++            if (function instanceof DensityFunctions.YClampedGradient gradient) {
++                int index = this.nodeCount++;
++                this.body.u8(CANVAS$OP_Y_CLAMPED_GRADIENT);
++                this.body.i32(gradient.fromY());
++                this.body.i32(gradient.toY());
++                this.body.f64(gradient.fromValue());
++                this.body.f64(gradient.toValue());
++                return index;
++            }
++            if (function instanceof DensityFunctions.Noise noiseNode) {
++                NormalNoise normal = noiseNode.noise().noise();
++                if (normal == null) {
++                    return this.emitConst(0.0);
++                }
++                int id = this.bank.normalId(normal);
++                if (id < 0) {
++                    return -1;
++                }
++                int index = this.nodeCount++;
++                this.body.u8(CANVAS$OP_NOISE);
++                this.body.u32(id);
++                this.body.f64(noiseNode.xzScale());
++                this.body.f64(noiseNode.yScale());
++                return index;
++            }
++            if (function instanceof DensityFunctions.WeirdScaledSampler weird) {
++                NormalNoise normal = weird.noise().noise();
++                if (normal == null) {
++                    return this.emitConst(0.0);
++                }
++                int id = this.bank.normalId(normal);
++                if (id < 0) {
++                    return -1;
++                }
++                int input = this.lower(weird.input());
++                if (input < 0) {
++                    return -1;
++                }
++                int rarityType = switch (weird.rarityValueMapper()) {
++                    case TYPE1 -> CANVAS$RARITY_TYPE1;
++                    case TYPE2 -> CANVAS$RARITY_TYPE2;
++                };
++                int index = this.nodeCount++;
++                this.body.u8(CANVAS$OP_WEIRD_SCALED);
++                this.body.u32(input);
++                this.body.u32(id);
++                this.body.u32(rarityType);
++                return index;
++            }
++            if (function instanceof DensityFunctions.Ap2 ap2) {
++                int opcode = switch (ap2.type()) {
++                    case ADD -> CANVAS$OP_ADD;
++                    case MUL -> CANVAS$OP_MUL;
++                    case MIN -> CANVAS$OP_MIN;
++                    case MAX -> CANVAS$OP_MAX;
++                };
++                return this.emitBinary(opcode, ap2.argument1(), ap2.argument2());
++            }
++            if (function instanceof DensityFunctions.MulOrAdd mulOrAdd) {
++                int input = this.lower(mulOrAdd.input());
++                if (input < 0) {
++                    return -1;
++                }
++                int index = this.nodeCount++;
++                this.body.u8(mulOrAdd.specificType() == DensityFunctions.MulOrAdd.Type.MUL ? CANVAS$OP_MUL_IMM : CANVAS$OP_ADD_IMM);
++                this.body.u32(input);
++                this.body.f64(mulOrAdd.argument());
++                return index;
++            }
++            if (function instanceof DensityFunctions.Mapped mapped) {
++                int input = this.lower(mapped.input());
++                if (input < 0) {
++                    return -1;
++                }
++                int subtype = switch (mapped.type()) {
++                    case ABS -> CANVAS$MAP_ABS;
++                    case SQUARE -> CANVAS$MAP_SQUARE;
++                    case CUBE -> CANVAS$MAP_CUBE;
++                    case HALF_NEGATIVE -> CANVAS$MAP_HALF_NEGATIVE;
++                    case QUARTER_NEGATIVE -> CANVAS$MAP_QUARTER_NEGATIVE;
++                    case INVERT -> CANVAS$MAP_INVERT;
++                    case SQUEEZE -> CANVAS$MAP_SQUEEZE;
++                };
++                int index = this.nodeCount++;
++                this.body.u8(CANVAS$OP_MAPPED);
++                this.body.u32(input);
++                this.body.u8(subtype);
++                return index;
++            }
++            if (function instanceof DensityFunctions.Clamp clamp) {
++                int input = this.lower(clamp.input());
++                if (input < 0) {
++                    return -1;
++                }
++                int index = this.nodeCount++;
++                this.body.u8(CANVAS$OP_CLAMP);
++                this.body.u32(input);
++                this.body.f64(clamp.minValue());
++                this.body.f64(clamp.maxValue());
++                return index;
++            }
++            if (function instanceof DensityFunctions.RangeChoice choice) {
++                int input = this.lower(choice.input());
++                if (input < 0) {
++                    return -1;
++                }
++                int inRange = this.lower(choice.whenInRange());
++                if (inRange < 0) {
++                    return -1;
++                }
++                int outOfRange = this.lower(choice.whenOutOfRange());
++                if (outOfRange < 0) {
++                    return -1;
++                }
++                int index = this.nodeCount++;
++                this.body.u8(CANVAS$OP_RANGE_CHOICE);
++                this.body.u32(input);
++                this.body.u32(inRange);
++                this.body.u32(outOfRange);
++                this.body.f64(choice.minInclusive());
++                this.body.f64(choice.maxExclusive());
++                return index;
++            }
++            if (function instanceof DensityFunctions.BlendDensity blendDensity) {
++                return this.lower(blendDensity.input());
++            }
++            if (function instanceof DensityFunctions.HolderHolder holderHolder) {
++                if (!holderHolder.function().isBound()) {
++                    return -1;
++                }
++                return this.lower(holderHolder.function().value());
++            }
++            if (function instanceof BlendedNoise blendedNoise) {
++                int id = this.bank.blendedId(blendedNoise);
++                if (id < 0) {
++                    return -1;
++                }
++                int index = this.nodeCount++;
++                this.body.u8(CANVAS$OP_BLENDED);
++                this.body.u32(id);
++                return index;
++            }
++            if (function == DensityFunctions.BlendAlpha.INSTANCE) {
++                return this.emitConst(1.0);
++            }
++            if (function == DensityFunctions.BlendOffset.INSTANCE) {
++                return this.emitConst(0.0);
++            }
++            return -1;
++        }
++    }
++
++    private static NoiseTape canvas$compileNoiseTape(
++        final DensityFunction root, final NoiseBankBuilder bank, final NoiseFlatCacheResolver resolver
++    ) {
++        TapeCompiler compiler = new TapeCompiler(bank, resolver);
++        int output = compiler.lower(root);
++        if (output < 0) {
++            return null;
++        }
++        BlobWriter writer = new BlobWriter(16 + compiler.body.pos);
++        writer.u32(CANVAS$WG_PROGRAM_MAGIC);
++        writer.u32(CANVAS$WG_PROGRAM_VERSION);
++        writer.u32(compiler.nodeCount);
++        writer.u32(output);
++        writer.raw(compiler.body.buf, compiler.body.pos);
++        return new NoiseTape(writer.toByteArray(), compiler.maxFlatIdx + 1);
++    }
++
++    public static final class NoiseTapeCache {
++        private final NoiseBankBuilder builder;
++        private final NoiseNative.Bank bank;
++        private final IdentityHashMap<DensityFunction, NoiseTape> templates = new IdentityHashMap<>();
++        private final IdentityHashMap<DensityFunction, Boolean> unsupported = new IdentityHashMap<>();
++        private final IdentityHashMap<DensityFunction, Integer> flatSlots = new IdentityHashMap<>();
++        private final ArrayList<DensityFunction> flatOriginals = new ArrayList<>();
++        private final HashMap<BlobKey, NoiseNative.Program> programs = new HashMap<>();
++        private final HashMap<BlobKey, Boolean> failedPrograms = new HashMap<>();
++
++        private NoiseTapeCache(final NoiseBankBuilder builder, final NoiseNative.Bank bank) {
++            this.builder = builder;
++            this.bank = bank;
++        }
++
++        public boolean isAvailable() {
++            return this.bank != null;
++        }
++
++        public synchronized NoiseNative.Program getOrCreateProgram(final DensityFunction originalRoot) {
++            if (this.bank == null || originalRoot == null) {
++                return null;
++            }
++            if (this.unsupported.containsKey(originalRoot)) {
++                return null;
++            }
++            NoiseTape tape = this.templates.get(originalRoot);
++            if (tape == null) {
++                tape = DensityFunctions.canvas$compileNoiseTape(originalRoot, this.builder, this::flatSlot);
++                if (tape == null) {
++                    this.unsupported.put(originalRoot, Boolean.TRUE);
++                    return null;
++                }
++                this.templates.put(originalRoot, tape);
++            }
++            BlobKey key = new BlobKey(tape.blob);
++            if (this.failedPrograms.containsKey(key)) {
++                return null;
++            }
++            NoiseNative.Program program = this.programs.get(key);
++            if (program == null) {
++                program = this.bank.createProgram(tape.blob, tape.flatCount);
++                if (program == null) {
++                    this.failedPrograms.put(key, Boolean.TRUE);
++                    return null;
++                }
++                this.programs.put(key, program);
++            }
++            return program;
++        }
++
++        private synchronized int flatSlot(final DensityFunction function) {
++            Integer slot = this.flatSlots.get(function);
++            if (slot != null) {
++                return slot;
++            }
++            int next = this.flatOriginals.size();
++            this.flatSlots.put(function, next);
++            this.flatOriginals.add(function);
++            return next;
++        }
++
++        public synchronized DensityFunction[] flatOriginalsSnapshot() {
++            return this.flatOriginals.toArray(new DensityFunction[0]);
++        }
++    }
++
++    public static NoiseTapeCache canvas$createNoiseTapeCache(final RandomState randomState) {
++        if (!NoiseNative.isEnabled()) {
++            return new NoiseTapeCache(null, null);
++        }
++        NoiseBankBuilder builder = NoiseBankBuilder.fromRouter(randomState.router());
++        byte[] blob = builder.serialize();
++        NoiseNative.Bank bank = blob == null ? null : NoiseNative.Bank.create(blob);
++        return new NoiseTapeCache(builder, bank);
++    }
++    // Canvas end - native noise bank builder, density tape lowering and per-RandomState cache
+ }

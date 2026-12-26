@@ -1,0 +1,23 @@
+--- a/net/minecraft/world/level/levelgen/synth/NormalNoise.java
++++ b/net/minecraft/world/level/levelgen/synth/NormalNoise.java
+@@ -79,6 +_,20 @@
+         return (this.first.getValue(x, y, z) + this.second.getValue(x2, y2, z2)) * this.valueFactor;
+     }
+ 
++    // Canvas start - native noise tape accessors
++    public PerlinNoise canvas$first() {
++        return this.first;
++    }
++
++    public PerlinNoise canvas$second() {
++        return this.second;
++    }
++
++    public double canvas$valueFactor() {
++        return this.valueFactor;
++    }
++    // Canvas end - native noise tape accessors
++
+     public NormalNoise.NoiseParameters parameters() {
+         return this.parameters;
+     }

@@ -1,5 +1,238 @@
 --- a/net/minecraft/world/level/levelgen/NoiseChunk.java
 +++ b/net/minecraft/world/level/levelgen/NoiseChunk.java
+@@ -1,11 +_,13 @@
+ package net.minecraft.world.level.levelgen;
+ 
+ import com.google.common.collect.Lists;
++import io.canvasmc.canvas.stream.NoiseNative;
+ import it.unimi.dsi.fastutil.longs.Long2IntMap;
+ import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.HashMap;
++import java.util.IdentityHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import net.minecraft.core.QuartPos;
+@@ -32,6 +_,34 @@
+     private final List<NoiseChunk.NoiseInterpolator> interpolators;
+     private final List<NoiseChunk.CacheAllInCell> cellCaches;
+     private final Map<DensityFunction, DensityFunction> wrapped = new HashMap<>();
++    // Canvas start - native noise tape cache
++    private final IdentityHashMap<DensityFunction, DensityFunction> canvas$originalToWrapped = new IdentityHashMap<>();
++    private final DensityFunction.Visitor canvas$wrapVisitor = new DensityFunctions.MarkerVisitor() {
++        @Override
++        public DensityFunction apply(final DensityFunction function) {
++            return NoiseChunk.this.wrap(function);
++        }
++
++        @Override
++        public DensityFunction applyMarker(final DensityFunction originalMarker, final DensityFunction mappedMarker) {
++            DensityFunction wrapped = NoiseChunk.this.wrap(mappedMarker);
++            if (originalMarker instanceof DensityFunctions.Marker marker) {
++                if (marker.type() == DensityFunctions.Marker.Type.FlatCache) {
++                    NoiseChunk.this.canvas$originalToWrapped.put(marker, wrapped);
++                } else if (marker.type() == DensityFunctions.Marker.Type.Interpolated && wrapped instanceof NoiseChunk.NoiseInterpolator interpolator) {
++                    interpolator.canvas$originalRoot = marker.wrapped();
++                }
++            }
++            return wrapped;
++        }
++    };
++    private final DensityFunctions.NoiseTapeCache canvas$noiseCache;
++    private boolean canvas$nativePrepared;
++    private boolean canvas$nativeActive;
++    private double[][] canvas$flatCacheValues;
++    private int canvas$flatSize;
++    private double[] canvas$verifyBuffer;
++    // Canvas end - native noise tape cache
+     private final Long2IntMap preliminarySurfaceLevelCache = new Long2IntOpenHashMap();
+     private final Aquifer aquifer;
+     private final DensityFunction preliminarySurfaceLevel;
+@@ -118,6 +_,11 @@
+         this.noiseSizeXZ = QuartPos.fromBlock(cellCountXZ * this.cellWidth);
+         this.blender = blender;
+         this.beardifier = beardifier;
++        // Canvas start - native noise tape cache
++        this.canvas$noiseCache = NoiseNative.isEnabled() && blender == Blender.empty()
++            ? randomState.canvas$noiseTapeCache()
++            : null;
++        // Canvas end - native noise tape cache
+         this.blendAlpha = new NoiseChunk.FlatCache(new NoiseChunk.BlendAlpha(), false);
+         this.blendOffset = new NoiseChunk.FlatCache(new NoiseChunk.BlendOffset(), false);
+         if (!blender.isEmpty()) {
+@@ -139,7 +_,9 @@
+         }
+ 
+         NoiseRouter router = randomState.router();
+-        NoiseRouter wrappedRouter = router.mapAll(this::wrap);
++        // Canvas start - native noise tape cache
++        NoiseRouter wrappedRouter = router.mapAll(this.canvas$wrapVisitor);
++        // Canvas end - native noise tape cache
+         this.preliminarySurfaceLevel = wrappedRouter.preliminarySurfaceLevel();
+         if (!settings.isAquifersEnabled()) {
+             this.aquifer = Aquifer.createDisabled(globalFluidPicker);
+@@ -155,7 +_,9 @@
+         DensityFunction fullNoiseValue = DensityFunctions.cacheAllInCell(
+                 DensityFunctions.add(wrappedRouter.finalDensity(), DensityFunctions.BeardifierMarker.INSTANCE)
+             )
+-            .mapAll(this::wrap);
++            // Canvas start - native noise tape cache
++            .mapAll(this.canvas$wrapVisitor);
++            // Canvas end - native noise tape cache
+         this.fullNoiseDensity = fullNoiseValue;
+         builder.add(context -> this.aquifer.computeSubstance(context, fullNoiseValue.compute(context)));
+         if (settings.oreVeinsEnabled()) {
+@@ -166,15 +_,17 @@
+     }
+ 
+     protected Climate.Sampler cachedClimateSampler(final NoiseRouter noises, final List<Climate.ParameterPoint> spawnTarget) {
++        // Canvas start - native noise tape cache
+         return new Climate.Sampler(
+-            noises.temperature().mapAll(this::wrap),
+-            noises.vegetation().mapAll(this::wrap),
+-            noises.continents().mapAll(this::wrap),
+-            noises.erosion().mapAll(this::wrap),
+-            noises.depth().mapAll(this::wrap),
+-            noises.ridges().mapAll(this::wrap),
++            noises.temperature().mapAll(this.canvas$wrapVisitor),
++            noises.vegetation().mapAll(this.canvas$wrapVisitor),
++            noises.continents().mapAll(this.canvas$wrapVisitor),
++            noises.erosion().mapAll(this.canvas$wrapVisitor),
++            noises.depth().mapAll(this.canvas$wrapVisitor),
++            noises.ridges().mapAll(this.canvas$wrapVisitor),
+             spawnTarget
+         );
++        // Canvas end - native noise tape cache
+     }
+ 
+     protected @Nullable BlockState getInterpolatedState() {
+@@ -235,6 +_,9 @@
+     private void fillSlice(final boolean slice0, final int cellX) {
+         this.cellStartBlockX = cellX * this.cellWidth;
+         this.inCellX = 0;
++        // Canvas start - native noise tape path
++        boolean canvas$native = this.canvas$prepareNativeSlice();
++        // Canvas end - native noise tape path
+ 
+         for (int cellZIndex = 0; cellZIndex < this.cellCountXZ + 1; cellZIndex++) {
+             int cellZ = this.firstCellZ + cellZIndex;
+@@ -244,6 +_,51 @@
+ 
+             for (NoiseChunk.NoiseInterpolator noiseInterpolator : this.interpolators) {
+                 double[] slice = (slice0 ? noiseInterpolator.slice0 : noiseInterpolator.slice1)[cellZIndex];
++                // Canvas start - native noise tape path
++                if (canvas$native && !noiseInterpolator.canvas$nativeFailed && noiseInterpolator.canvas$program != null) {
++                    double[] nativeOut = slice;
++                    if (NoiseNative.VERIFY) {
++                        if (this.canvas$verifyBuffer == null || this.canvas$verifyBuffer.length < slice.length) {
++                            this.canvas$verifyBuffer = new double[slice.length];
++                        }
++                        nativeOut = this.canvas$verifyBuffer;
++                    }
++                    int status = noiseInterpolator.canvas$program.evalSlice(
++                        this.canvas$flatCacheValues,
++                        this.canvas$flatSize,
++                        this.firstNoiseX,
++                        this.firstNoiseZ,
++                        this.cellStartBlockX,
++                        this.cellStartBlockZ,
++                        this.cellNoiseMinY * this.cellHeight,
++                        this.cellHeight,
++                        nativeOut,
++                        slice.length
++                    );
++                    if (status == NoiseNative.OK) {
++                        if (NoiseNative.VERIFY) {
++                            noiseInterpolator.fillArray(slice, this.sliceFillingContextProvider);
++                            for (int i = 0; i < slice.length; i++) {
++                                long nativeBits = Double.doubleToRawLongBits(nativeOut[i]);
++                                long javaBits = Double.doubleToRawLongBits(slice[i]);
++                                if (nativeBits != javaBits) {
++                                    throw new AssertionError(
++                                        "native noise mismatch: blockX=" + this.cellStartBlockX
++                                            + ", blockY=" + (this.cellNoiseMinY * this.cellHeight + i * this.cellHeight)
++                                            + ", blockZ=" + this.cellStartBlockZ
++                                            + ", interpolator=" + this.interpolators.indexOf(noiseInterpolator)
++                                            + ", yIndex=" + i
++                                            + ", java=" + slice[i] + " (0x" + Long.toHexString(javaBits) + ")"
++                                            + ", native=" + nativeOut[i] + " (0x" + Long.toHexString(nativeBits) + ")"
++                                    );
++                                }
++                            }
++                        }
++                        continue;
++                    }
++                    noiseInterpolator.canvas$nativeFailed = true;
++                }
++                // Canvas end - native noise tape path
+                 noiseInterpolator.fillArray(slice, this.sliceFillingContextProvider);
+             }
+         }
+@@ -251,6 +_,63 @@
+         this.arrayInterpolationCounter++;
+     }
+ 
++    // Canvas start - native noise tape path
++    private boolean canvas$prepareNativeSlice() {
++        if (this.canvas$nativePrepared) {
++            return this.canvas$nativeActive;
++        }
++        this.canvas$nativePrepared = true;
++        this.canvas$nativeActive = false;
++        DensityFunctions.NoiseTapeCache cache = this.canvas$noiseCache;
++        if (cache == null || !cache.isAvailable() || this.blender != Blender.empty()) {
++            return false;
++        }
++
++        boolean anyProgram = false;
++        for (NoiseChunk.NoiseInterpolator interpolator : this.interpolators) {
++            DensityFunction originalRoot = interpolator.canvas$originalRoot;
++            if (originalRoot == null) {
++                continue;
++            }
++            NoiseNative.Program program = cache.getOrCreateProgram(originalRoot);
++            if (program != null) {
++                interpolator.canvas$program = program;
++                anyProgram = true;
++            }
++        }
++        if (!anyProgram) {
++            return false;
++        }
++
++        int flatSize = this.noiseSizeXZ + 1;
++        int expectedDoubles = flatSize * flatSize;
++        DensityFunction[] flatOriginals = cache.flatOriginalsSnapshot();
++        double[][] flatValues = new double[flatOriginals.length][];
++        for (int i = 0; i < flatOriginals.length; i++) {
++            DensityFunction wrapped = this.canvas$originalToWrapped.get(flatOriginals[i]);
++            if (!(wrapped instanceof NoiseChunk.FlatCache flatCache)
++                || flatCache.sizeXZ != flatSize
++                || flatCache.values.length != expectedDoubles) {
++                for (NoiseChunk.NoiseInterpolator interpolator : this.interpolators) {
++                    interpolator.canvas$program = null;
++                }
++                return false;
++            }
++            flatValues[i] = flatCache.values;
++        }
++        for (NoiseChunk.NoiseInterpolator interpolator : this.interpolators) {
++            NoiseNative.Program program = interpolator.canvas$program;
++            if (program != null && program.flatCount() > flatValues.length) {
++                interpolator.canvas$program = null;
++            }
++        }
++        this.canvas$flatSize = flatSize;
++        this.canvas$flatCacheValues = flatValues;
++        this.canvas$nativeActive = true;
++        return true;
++    }
++    // Canvas end - native noise tape path
++
+     public void initializeForFirstCellX() {
+         if (this.interpolating) {
+             throw new IllegalStateException("Staring interpolation twice");
 @@ -377,7 +_,17 @@
      }
  
@@ -19,3 +252,85 @@
      }
  
      private DensityFunction wrapNew(final DensityFunction function) {
+@@ -516,6 +_,13 @@
+             this.function.fillArray(output, contextProvider);
+         }
+ 
++        // Canvas start - native noise tape path
++        @Override
++        public DensityFunction mapAll(final DensityFunction.Visitor visitor) {
++            return this;
++        }
++        // Canvas end - native noise tape path
++
+         @Override
+         public DensityFunction wrapped() {
+             return this.function;
+@@ -560,6 +_,13 @@
+             contextProvider.fillAllDirectly(output, this);
+         }
+ 
++        // Canvas start - native noise tape path
++        @Override
++        public DensityFunction mapAll(final DensityFunction.Visitor visitor) {
++            return this;
++        }
++        // Canvas end - native noise tape path
++
+         @Override
+         public DensityFunction wrapped() {
+             return this.noiseFiller;
+@@ -618,6 +_,13 @@
+             }
+         }
+ 
++        // Canvas start - native noise tape path
++        @Override
++        public DensityFunction mapAll(final DensityFunction.Visitor visitor) {
++            return this;
++        }
++        // Canvas end - native noise tape path
++
+         @Override
+         public DensityFunction wrapped() {
+             return this.function;
+@@ -666,6 +_,13 @@
+             contextProvider.fillAllDirectly(output, this);
+         }
+ 
++        // Canvas start - native noise tape path
++        @Override
++        public DensityFunction mapAll(final DensityFunction.Visitor visitor) {
++            return this;
++        }
++        // Canvas end - native noise tape path
++
+         @Override
+         public DensityFunction wrapped() {
+             return this.noiseFiller;
+@@ -692,6 +_,11 @@
+     }
+ 
+     public class NoiseInterpolator implements NoiseChunk.NoiseChunkDensityFunction, DensityFunctions.MarkerOrMarked {
++        // Canvas start - native noise tape path
++        private DensityFunction canvas$originalRoot;
++        private NoiseNative.Program canvas$program;
++        private boolean canvas$nativeFailed;
++        // Canvas end - native noise tape path
+         private double[][] slice0;
+         private double[][] slice1;
+         private final DensityFunction noiseFiller;
+@@ -790,6 +_,13 @@
+                 this.wrapped().fillArray(output, contextProvider);
+             }
+         }
++
++        // Canvas start - native noise tape path
++        @Override
++        public DensityFunction mapAll(final DensityFunction.Visitor visitor) {
++            return this;
++        }
++        // Canvas end - native noise tape path
+ 
+         @Override
+         public DensityFunction wrapped() {

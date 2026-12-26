@@ -1,0 +1,28 @@
+--- a/net/minecraft/world/level/levelgen/RandomState.java
++++ b/net/minecraft/world/level/levelgen/RandomState.java
+@@ -136,4 +_,25 @@
+     public PositionalRandomFactory oreRandom() {
+         return this.oreRandom;
+     }
++
++    // Canvas start - native noise tape cache
++    private volatile DensityFunctions.NoiseTapeCache canvas$noiseTapeCache;
++
++    DensityFunctions.NoiseTapeCache canvas$noiseTapeCache() {
++        DensityFunctions.NoiseTapeCache cache = this.canvas$noiseTapeCache;
++        if (cache != null) {
++            return cache;
++        }
++
++        synchronized (this) {
++            cache = this.canvas$noiseTapeCache;
++            if (cache == null) {
++                cache = DensityFunctions.canvas$createNoiseTapeCache(this);
++                this.canvas$noiseTapeCache = cache;
++            }
++
++            return cache;
++        }
++    }
++    // Canvas end - native noise tape cache
+ }

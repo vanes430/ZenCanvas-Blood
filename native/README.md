@@ -2,7 +2,7 @@
 
 ZenCanvas-Calx's native streaming layer lives in **one** shared library, `libcanvas_stream`, built
 from C + Calx's `std.zlib` runtime (`vendor/calx_zlib.c`) and called from Java 25 through Panama
-FFM. It covers two pieces:
+FFM. It covers three pieces:
 
 ## 1. zlib deflate codec (`std.zlib`)
 
@@ -31,12 +31,39 @@ logging and API objects — but never opens/reads/writes `.mca` contents or stat
 - `-Dcanvas.stream.library=/path/to/libcanvas_stream.so` overrides the bundled library.
 - If the region ABI is absent/unavailable, `RegionFile` falls back to the original Java path.
 
+## 3. Native MC 26.1.2 noise & density-slice tape evaluator
+
+Implemented in `src/canvas_stream_noise.c` and exposed through `cs_noise_*` / `cs_wg_*`
+(`CS_NOISE_ABI_VERSION=1`):
+
+- `cs_noise_bank_create/destroy` — immutable bank of `ImprovedNoise`, `PerlinNoise`, `NormalNoise`
+  and `BlendedNoise` objects encoded from a Java-built little-endian blob.
+- `cs_wg_program_create/destroy` — compiled density-function tape (DAG, bit-exact f64).
+- `cs_wg_slice_eval` — evaluates one interpolation slice (n=49 for overworld chunks, n=2 for
+  heightmap columns) in a single FFI call, with lazy memoized per-Y evaluation, shared DAG
+  subexpressions, `RANGE_CHOICE` short-circuit and zero allocation during evaluation.
+
+The C math is compiled with `-fno-fast-math -ffp-contract=off -fno-tree-vectorize` so every
+result matches the JVM's `double` math bit-for-bit. Java integration lives in
+`io.canvasmc.canvas.stream.NoiseNative` plus the `DensityFunctions` / `NoiseChunk` /
+`RandomState` / noise synth patches; unsupported tape ops (splines, shifted noise, `Cache2D`,
+`CacheAllInCell`, `FindTopSurface`, `Beardifier`, End island) fall back to Java, and blended
+chunks (`Blender != empty`) stay on the Java path.
+
+- `-Dcanvas.stream.noise=auto|on|off` (default `auto`: use native when the noise ABI is present)
+- `-Dcanvas.stream.noise.verify=true` (debug only) — dual-runs native and Java per slice and throws
+  `AssertionError` on any raw-bit mismatch; do not enable during benchmarks.
+- Slice evaluation uses a non-critical downcall with reusable per-thread direct segments.
+
 ## Layout
 
-- `include/canvas_stream_abi.h` — versioned C ABI (`CS_ABI_VERSION=1`, `CS_REGION_ABI_VERSION=1`).
+- `include/canvas_stream_abi.h` — versioned C ABI (`CS_ABI_VERSION=1`, `CS_REGION_ABI_VERSION=1`,
+  `CS_NOISE_ABI_VERSION=1`).
 - `src/canvas_stream_zlib.c` / `vendor/calx_zlib.c` + `vendor/calx_rt.h` — zlib shim + Calx std.zlib (MIT).
 - `src/canvas_stream_region.c` — native Anvil region engine (POSIX; skipped on Windows).
-- `smoke/NativeZlibSmoke.java`, `smoke/RegionStreamSmoke.java` — CI smoke tests used by `native/smoke.sh`/workflow.
+- `src/canvas_stream_noise.c` — native noise / density-slice tape evaluator.
+- `smoke/NativeZlibSmoke.java`, `smoke/RegionStreamSmoke.java`, `smoke/NoiseParitySmoke.java` —
+  CI smoke tests run by `.github/workflows/build.yml`.
 - `build.sh` — builds `<out>/<os>-<arch>/libcanvas_stream.{so,dylib,dll}`.
 
 ## Build integration

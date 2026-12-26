@@ -28,6 +28,19 @@
      public ImprovedNoise(final RandomSource random) {
          this.xo = random.nextDouble() * 256.0;
          this.yo = random.nextDouble() * 256.0;
+@@ -29,6 +_,12 @@
+         }
+     }
+ 
++    // Canvas start - native noise tape accessors
++    public byte[] canvas$p() {
++        return this.p;
++    }
++    // Canvas end - native noise tape accessors
++
+     public double noise(final double _x, final double _y, final double _z) {
+         return this.noise(_x, _y, _z, 0.0, 0.0);
+     }
 @@ -38,9 +_,11 @@
          double x = _x + this.xo;
          double y = _y + this.yo;

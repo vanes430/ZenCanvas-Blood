@@ -1,0 +1,560 @@
+package io.canvasmc.canvas.stream;
+
+import java.io.InputStream;
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.ref.Cleaner;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Panama FFM bridge to the native MC 26.1.2 noise & density-slice tape evaluator in
+ * libcanvas_stream. Mirrors the loader/property conventions of {@link StreamNative}
+ * and {@link RegionStreamNative}; the shared library is resolved through
+ * {@code -Dcanvas.stream.library}.
+ *
+ * <p>The slice evaluator uses a non-critical downcall (blended slices take ~94 us) with
+ * reusable per-thread direct segments, so evaluating a slice never allocates on the hot
+ * path. {@link Bank} and {@link Program} handles own native memory through a
+ * {@link Cleaner}, so an unloaded {@code RandomState} never leaks the native bank or
+ * compiled tapes.</p>
+ */
+public final class NoiseNative {
+    public static final int ABI_VERSION = 1;
+    public static final String PROPERTY = "canvas.stream.noise";
+    public static final String LIBRARY_PROPERTY = "canvas.stream.library";
+    public static final String VERIFY_PROPERTY = "canvas.stream.noise.verify";
+    public static final boolean VERIFY = Boolean.parseBoolean(System.getProperty(VERIFY_PROPERTY, "false").trim());
+
+    public static final int OK = 0;
+    public static final int ERR_INVALID_ARG = -1;
+    public static final int ERR_TOO_LARGE = -7;
+    public static final int ERR_INTERNAL = -8;
+
+    private static final Linker LINKER = Linker.nativeLinker();
+    private static final Arena LIBRARY_ARENA = Arena.ofShared();
+    private static final boolean AVAILABLE;
+    private static final String STATUS;
+    private static final MethodHandle BANK_CREATE;
+    private static final MethodHandle BANK_DESTROY;
+    private static final MethodHandle PROGRAM_CREATE;
+    private static final MethodHandle PROGRAM_DESTROY;
+    private static final MethodHandle SCRATCH_BYTES;
+    private static final MethodHandle SLICE_EVAL;
+
+    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+
+    static {
+        boolean ok = false;
+        String status = "disabled";
+        MethodHandle bankCreate = null;
+        MethodHandle bankDestroy = null;
+        MethodHandle programCreate = null;
+        MethodHandle programDestroy = null;
+        MethodHandle scratchBytes = null;
+        MethodHandle sliceEval = null;
+        try {
+            String mode = System.getProperty(PROPERTY, "auto").trim().toLowerCase(Locale.ROOT);
+            if ("off".equals(mode) || "false".equals(mode) || "0".equals(mode)) {
+                status = "disabled by -D" + PROPERTY + "=off";
+            } else if (!"auto".equals(mode) && !"on".equals(mode) && !"true".equals(mode) && !"1".equals(mode)) {
+                status = "unknown -D" + PROPERTY + " value '" + mode + "'";
+            } else {
+                Path path = resolveLibrary();
+                if (path == null) {
+                    status = "no bundled library for " + platform();
+                } else {
+                    SymbolLookup lookup = SymbolLookup.libraryLookup(path, LIBRARY_ARENA);
+                    Optional<MemorySegment> abiSymbol = lookup.find("cs_noise_abi_version");
+                    if (abiSymbol.isEmpty()) {
+                        status = "library has no noise ABI";
+                    } else {
+                        MethodHandle abi = LINKER.downcallHandle(abiSymbol.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT));
+                        int version = (int) abi.invokeExact();
+                        if (version != ABI_VERSION) {
+                            status = "ABI mismatch: library=" + version + ", expected=" + ABI_VERSION;
+                        } else {
+                            bankCreate = LINKER.downcallHandle(
+                                find(lookup, "cs_noise_bank_create"),
+                                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
+                            );
+                            bankDestroy = LINKER.downcallHandle(
+                                find(lookup, "cs_noise_bank_destroy"),
+                                FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG)
+                            );
+                            programCreate = LINKER.downcallHandle(
+                                find(lookup, "cs_wg_program_create"),
+                                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
+                            );
+                            programDestroy = LINKER.downcallHandle(
+                                find(lookup, "cs_wg_program_destroy"),
+                                FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG)
+                            );
+                            scratchBytes = LINKER.downcallHandle(
+                                find(lookup, "cs_wg_program_scratch_bytes"),
+                                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
+                            );
+                            // Non-critical: blended slices take ~94 us, so critical(true) is not appropriate here.
+                            sliceEval = LINKER.downcallHandle(
+                                find(lookup, "cs_wg_slice_eval"),
+                                FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_LONG
+                                )
+                            );
+                            ok = true;
+                            status = "enabled (" + path.getFileName() + ", abi=" + version + ")";
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            status = "load failed: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+            ok = false;
+        }
+        AVAILABLE = ok;
+        STATUS = status;
+        BANK_CREATE = bankCreate;
+        BANK_DESTROY = bankDestroy;
+        PROGRAM_CREATE = programCreate;
+        PROGRAM_DESTROY = programDestroy;
+        SCRATCH_BYTES = scratchBytes;
+        SLICE_EVAL = sliceEval;
+    }
+
+    private NoiseNative() {
+    }
+
+    public static boolean isEnabled() {
+        return AVAILABLE;
+    }
+
+    public static String statusDescription() {
+        return STATUS;
+    }
+
+    public static long createBank(final byte[] blob) {
+        if (!AVAILABLE || blob == null || blob.length == 0) {
+            return 0L;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment segment = arena.allocate(blob.length);
+            MemorySegment.copy(blob, 0, segment, ValueLayout.JAVA_BYTE, 0L, blob.length);
+            return (long) BANK_CREATE.invokeExact(segment, (long) blob.length);
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    public static void destroyBank(final long handle) {
+        if (!AVAILABLE || handle == 0L) {
+            return;
+        }
+        try {
+            BANK_DESTROY.invokeExact(handle);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static long createProgram(final byte[] blob) {
+        if (!AVAILABLE || blob == null || blob.length == 0) {
+            return 0L;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment segment = arena.allocate(blob.length);
+            MemorySegment.copy(blob, 0, segment, ValueLayout.JAVA_BYTE, 0L, blob.length);
+            return (long) PROGRAM_CREATE.invokeExact(segment, (long) blob.length);
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    public static void destroyProgram(final long handle) {
+        if (!AVAILABLE || handle == 0L) {
+            return;
+        }
+        try {
+            PROGRAM_DESTROY.invokeExact(handle);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static long scratchBytes(final long programHandle) {
+        if (!AVAILABLE || programHandle == 0L) {
+            return 0L;
+        }
+        try {
+            return (long) SCRATCH_BYTES.invokeExact(programHandle);
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    /**
+     * Evaluates a vertical density slice into {@code out[0..n)}.
+     *
+     * <p>{@code flatCaches} holds each flat cache's {@code values} array in the program's
+     * flat-index order; each array must be laid out as
+     * {@code values[x + z * flatSize]} with {@code flatSize = noiseSizeXZ + 1}. The
+     * arrays are packed into the worker's direct segment once per chunk (the same
+     * {@code flatCaches} identity is reused across slices). Returns {@link #OK} or a
+     * negative {@code cs_status}; callers fall back to Java on any non-OK status.</p>
+     */
+    public static int evalSlice(
+        final long bankHandle,
+        final long programHandle,
+        final long requiredScratchBytes,
+        final double[][] flatCaches,
+        final int flatSize,
+        final int firstNoiseX,
+        final int firstNoiseZ,
+        final int blockX,
+        final int blockZ,
+        final int y0,
+        final int dy,
+        final double[] out,
+        final int n
+    ) {
+        if (!AVAILABLE || bankHandle == 0L || programHandle == 0L) {
+            return ERR_INVALID_ARG;
+        }
+        if (n < 0 || (n > 0 && (out == null || out.length < n))) {
+            return ERR_INVALID_ARG;
+        }
+        if (requiredScratchBytes < 0L || requiredScratchBytes > Integer.MAX_VALUE) {
+            return ERR_TOO_LARGE;
+        }
+        final int flatCount = flatCaches == null ? 0 : flatCaches.length;
+        if (flatCount < 0 || (flatCount > 0 && flatSize <= 0)) {
+            return ERR_INVALID_ARG;
+        }
+
+        Scratch s = SCRATCH.get();
+        long plane = (long) flatSize * (long) flatSize;
+        if (flatCount > 0 && plane > Integer.MAX_VALUE) {
+            return ERR_TOO_LARGE;
+        }
+        long neededFlat = plane * flatCount;
+        if (flatCount > 0 && neededFlat / flatCount != plane) {
+            return ERR_TOO_LARGE;
+        }
+        if (neededFlat > (Integer.MAX_VALUE / 8L)) {
+            return ERR_TOO_LARGE;
+        }
+
+        if (s.flatOwner != flatCaches || s.packedFlatSize != flatSize || s.packedFlatCount != flatCount) {
+            if (flatCount > 0) {
+                if (neededFlat > s.flatCapacity) {
+                    long newCapacity = Math.max(neededFlat, Math.max(256L, s.flatCapacity * 2L));
+                    if (newCapacity > (Integer.MAX_VALUE / 8L)) {
+                        return ERR_TOO_LARGE;
+                    }
+                    s.flatCaches = s.arena.allocate(newCapacity * 8L);
+                    s.flatCapacity = newCapacity;
+                }
+                int planeInt = (int) plane;
+                for (int i = 0; i < flatCount; i++) {
+                    double[] values = flatCaches[i];
+                    if (values == null || values.length != planeInt) {
+                        return ERR_INVALID_ARG;
+                    }
+                    MemorySegment.copy(values, 0, s.flatCaches, ValueLayout.JAVA_DOUBLE, (long) i * plane * 8L, planeInt);
+                }
+            }
+            s.flatOwner = flatCaches;
+            s.packedFlatSize = flatSize;
+            s.packedFlatCount = flatCount;
+        }
+
+        if (n > 0 && n > s.outCapacity) {
+            long newCapacity = Math.max((long) n, Math.max(256L, s.outCapacity * 2L));
+            if (newCapacity > (Integer.MAX_VALUE / 8L)) {
+                return ERR_TOO_LARGE;
+            }
+            s.out = s.arena.allocate(newCapacity * 8L);
+            s.outCapacity = newCapacity;
+        }
+
+        if (requiredScratchBytes > s.workCapacity) {
+            long newCapacity = Math.max(requiredScratchBytes, Math.max(4096L, s.workCapacity * 2L));
+            if (newCapacity > Integer.MAX_VALUE) {
+                return ERR_TOO_LARGE;
+            }
+            s.work = s.arena.allocate(newCapacity);
+            s.workCapacity = newCapacity;
+        }
+
+        final MemorySegment flatSegment = flatCount == 0 ? MemorySegment.NULL : s.flatCaches;
+        final MemorySegment outSegment = n == 0 ? MemorySegment.NULL : s.out;
+        final MemorySegment workSegment = requiredScratchBytes == 0L ? MemorySegment.NULL : s.work;
+
+        final int status;
+        try {
+            status = (int) SLICE_EVAL.invokeExact(
+                bankHandle, programHandle,
+                flatSegment, flatCount, flatSize,
+                firstNoiseX, firstNoiseZ,
+                blockX, blockZ,
+                y0, dy,
+                outSegment, n,
+                workSegment, requiredScratchBytes
+            );
+        } catch (Throwable t) {
+            return ERR_INTERNAL;
+        }
+
+        if (status == OK && n > 0) {
+            MemorySegment.copy(s.out, ValueLayout.JAVA_DOUBLE, 0L, out, 0, n);
+        }
+        return status;
+    }
+
+    private static MemorySegment find(final SymbolLookup lookup, final String name) {
+        Optional<MemorySegment> symbol = lookup.find(name);
+        if (symbol.isEmpty()) {
+            throw new LinkageError("missing native symbol " + name);
+        }
+        return symbol.get();
+    }
+
+    private static Path resolveLibrary() throws Exception {
+        String override = System.getProperty(LIBRARY_PROPERTY, "").trim();
+        if (!override.isEmpty()) {
+            Path path = Path.of(override);
+            if (!Files.isRegularFile(path)) {
+                throw new IllegalArgumentException("library not found: " + path);
+            }
+            return path;
+        }
+
+        String platform = platform();
+        String resource = "/native/" + platform + "/" + libraryName(platform);
+        try (InputStream in = NoiseNative.class.getResourceAsStream(resource)) {
+            if (in == null) {
+                return null;
+            }
+            byte[] bytes = in.readAllBytes();
+            String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)).substring(0, 16);
+            Path dir = Path.of(System.getProperty("java.io.tmpdir"), "canvas-stream-native");
+            Files.createDirectories(dir);
+            Path target = dir.resolve(digest + "-" + libraryName(platform));
+            if (!Files.isRegularFile(target) || Files.size(target) != bytes.length) {
+                Path temp = Files.createTempFile(dir, "libcanvas_stream-", ".tmp");
+                try {
+                    Files.write(temp, bytes);
+                    try {
+                        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                    } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } finally {
+                    Files.deleteIfExists(temp);
+                }
+            }
+            return target;
+        }
+    }
+
+    private static String platform() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        String osPart;
+        if (os.contains("win")) {
+            osPart = "windows";
+        } else if (os.contains("mac") || os.contains("darwin")) {
+            osPart = "macos";
+        } else if (os.contains("linux")) {
+            osPart = "linux";
+        } else {
+            osPart = os.replaceAll("[^a-z0-9]+", "");
+        }
+        String archPart;
+        if (arch.contains("aarch64") || arch.contains("arm64")) {
+            archPart = "arm64";
+        } else if (arch.contains("amd64") || arch.contains("x86_64") || arch.contains("x64")) {
+            archPart = "x64";
+        } else {
+            archPart = arch.replaceAll("[^a-z0-9]+", "");
+        }
+        return osPart + "-" + archPart;
+    }
+
+    private static String libraryName(final String platform) {
+        if (platform.startsWith("windows")) {
+            return "canvas_stream.dll";
+        }
+        if (platform.startsWith("macos")) {
+            return "libcanvas_stream.dylib";
+        }
+        return "libcanvas_stream.so";
+    }
+
+    private static final class Scratch {
+        final Arena arena = Arena.ofAuto();
+        MemorySegment out = MemorySegment.NULL;
+        long outCapacity;
+        MemorySegment flatCaches = MemorySegment.NULL;
+        long flatCapacity;
+        MemorySegment work = MemorySegment.NULL;
+        long workCapacity;
+        double[][] flatOwner;
+        int packedFlatSize = -1;
+        int packedFlatCount = -1;
+    }
+
+    /**
+     * Native bank/program lifetime holder. All programs created through a bank are
+     * destroyed by the same cleaner action, so a collected {@code RandomState} releases
+     * both the bank and its compiled tapes.
+     */
+    public static final class Bank implements AutoCloseable {
+        private static final Cleaner CLEANER = Cleaner.create();
+
+        private final Cleanup cleanup;
+        private final Cleaner.Cleanable cleanable;
+
+        private Bank(final long handle) {
+            this.cleanup = new Cleanup(handle);
+            this.cleanable = CLEANER.register(this, this.cleanup);
+        }
+
+        public static Bank create(final byte[] blob) {
+            long handle = NoiseNative.createBank(blob);
+            return handle == 0L ? null : new Bank(handle);
+        }
+
+        public long handle() {
+            return this.cleanup.bankHandle.get();
+        }
+
+        public Program createProgram(final byte[] blob, final int flatCount) {
+            if (this.handle() == 0L || blob == null) {
+                return null;
+            }
+            long handle = NoiseNative.createProgram(blob);
+            if (handle == 0L) {
+                return null;
+            }
+            long scratch = NoiseNative.scratchBytes(handle);
+            if (scratch <= 0L) {
+                NoiseNative.destroyProgram(handle);
+                return null;
+            }
+            if (!this.cleanup.addProgram(handle)) {
+                NoiseNative.destroyProgram(handle);
+                return null;
+            }
+            return new Program(this, handle, scratch, flatCount);
+        }
+
+        @Override
+        public void close() {
+            this.cleanable.clean();
+        }
+
+        private static final class Cleanup implements Runnable {
+            final AtomicLong bankHandle;
+            private final ArrayList<Long> programs = new ArrayList<>();
+
+            private Cleanup(final long handle) {
+                this.bankHandle = new AtomicLong(handle);
+            }
+
+            synchronized boolean addProgram(final long handle) {
+                if (this.bankHandle.get() == 0L) {
+                    return false;
+                }
+                this.programs.add(handle);
+                return true;
+            }
+
+            @Override
+            public void run() {
+                final Long[] pending;
+                synchronized (this) {
+                    pending = this.programs.toArray(new Long[0]);
+                    this.programs.clear();
+                }
+                for (Long program : pending) {
+                    if (program != null && program != 0L) {
+                        NoiseNative.destroyProgram(program);
+                    }
+                }
+                long bank = this.bankHandle.getAndSet(0L);
+                if (bank != 0L) {
+                    NoiseNative.destroyBank(bank);
+                }
+            }
+        }
+    }
+
+    /** Immutable compiled tape program bound to its owning {@link Bank}. */
+    public static final class Program {
+        private final Bank bank;
+        private final long handle;
+        private final long scratchBytes;
+        private final int flatCount;
+
+        private Program(final Bank bank, final long handle, final long scratchBytes, final int flatCount) {
+            this.bank = bank;
+            this.handle = handle;
+            this.scratchBytes = scratchBytes;
+            this.flatCount = flatCount;
+        }
+
+        public long handle() {
+            return this.handle;
+        }
+
+        public long scratchBytes() {
+            return this.scratchBytes;
+        }
+
+        public int flatCount() {
+            return this.flatCount;
+        }
+
+        public boolean isValid() {
+            return this.handle != 0L && this.bank.handle() != 0L;
+        }
+
+        public int evalSlice(
+            final double[][] flatCaches,
+            final int flatSize,
+            final int firstNoiseX,
+            final int firstNoiseZ,
+            final int blockX,
+            final int blockZ,
+            final int y0,
+            final int dy,
+            final double[] out,
+            final int n
+        ) {
+            return NoiseNative.evalSlice(
+                this.bank.handle(), this.handle, this.scratchBytes,
+                flatCaches, flatSize,
+                firstNoiseX, firstNoiseZ,
+                blockX, blockZ, y0, dy,
+                out, n
+            );
+        }
+    }
+}

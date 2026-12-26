@@ -28,7 +28,7 @@
          RegionFileVersion version = VERSIONS_BY_NAME.get(optionName);
          if (version != null) {
              selected = version;
-+            LOGGER.info("Region-file-compression: {} (native zlib: {}, native region: {})", optionName, io.canvasmc.canvas.stream.NativeZlib.status(), io.canvasmc.canvas.stream.RegionStreamNative.status()); // Canvas - native zlib + region streaming
++            LOGGER.info("Region-file-compression: {} (native zlib: {}, native region: {}, native noise: {})", optionName, io.canvasmc.canvas.stream.NativeZlib.status(), io.canvasmc.canvas.stream.RegionStreamNative.status(), io.canvasmc.canvas.stream.NoiseNative.statusDescription()); // Canvas - native zlib + region streaming + noise
          } else {
              LOGGER.error(
                  "Invalid `region-file-compression` value `{}` in server.properties. Please use one of: {}",
