@@ -389,7 +389,6 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
         dchk += 1u64
     }
     if !any_dirty { return CS_OK }
-    let flushed: [u8; 16] = [0u8; 16]
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
@@ -416,7 +415,6 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
             r.comp_lens[b] = comp_len.to_u32()
             r.raw_lens[b] = raw_len.to_u32()
             r.file_size = off + comp_len
-            flushed[b] = 1u8
         }
         b += 1u64
     }
@@ -440,9 +438,19 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
     if !hdr_ok || !fsync_fd(r.fd) { return CS_ERR_IO }
     let cb: u64 = 0u64
     while cb < LINEAR_BUCKETS {
-        if flushed[cb] != 0u8 { r.dirty[cb] = 0u8 }
+        r.dirty[cb] = 0u8
+        r.loaded[cb] = 0u8
+        let s: u64 = 0u64
+        while s < LINEAR_SLOTS_PER_BUCKET {
+            let idx: u64 = cb * LINEAR_SLOTS_PER_BUCKET + s
+            r.in_swap[idx] = 0u8
+            r.slot_off[idx] = 0u64
+            r.slot_len[idx] = 0u32
+            s += 1u64
+        }
         cb += 1u64
     }
+    r.data = std.bytes.Bytes.new()
     CS_OK
 }
 
