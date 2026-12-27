@@ -164,9 +164,8 @@
 +                while (consumer != null) {
 +                    final BiConsumer<CompoundTag, Throwable> next = this.callbacks.pollOrBlockAdds();
                      try {
--                        consumer.accept(value == null ? null : value.copy(), throwable);
 +                        // Canvas - avoid deep CompoundTag.copy() for the last/only consumer
-+                        consumer.accept(value == null ? null : (next == null ? value : value.copy()), throwable);
+                         consumer.accept(value == null ? null : value.copy(), throwable);
                      } catch (final Throwable thr) {
                          LOGGER.error("Callback " + ConcurrentUtil.genericToString(consumer) + " failed to handle chunk data (read) for task " + task.toString(), thr);
                      }
