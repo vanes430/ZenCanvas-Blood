@@ -210,7 +210,7 @@ pub fn cs_wg_aquifer_refresh_dist(
         let i: u64 = 1u64
         while i < 12u64 {
             let v: u32 = ps[i]
-            if v <= c {
+            if v <= d {
                 let n1: u32 = if a > v { a } else { v }
                 a = if a < v { a } else { v }
                 let n2: u32 = if b > n1 { b } else { n1 }
