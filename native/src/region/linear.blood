@@ -375,7 +375,7 @@ priv fn linear_encode_bucket(mut r: LinearRegion, bucket: u64, mut enc: std.comp
 priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.os.Libc, RegionSys } {
     // One reusable high-window encoder + buffers per flush call (not per open region handle).
     let opts: std.compress.zstd.EncodeOptions = std.compress.zstd.EncodeOptions {
-        window_log: 22u64,
+        window_log: 18u64,
         checksum: true,
         content_size: .None,
     }

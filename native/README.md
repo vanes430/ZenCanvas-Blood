@@ -8,7 +8,7 @@ ZenCanvas-Blood's native layer is written in **Blood** and built as one cdylib,
 `src/region/{abi,io,linear,types}.blood` implements the only native region format:
 
 - `r.X.Z.b_linear`: 512-byte `BLIN` v1 header, 16 buckets x 64 chunks, Zstd-compressed buckets
-  (Blood `std.compress.zstd` streaming encoder with `window_log=22`).
+  (Blood `std.compress.zstd` streaming encoder with `window_log=18`).
 - Writes stage raw NBT payloads in `r.X.Z.b_linear.swp` (journaled records, `pwrite_raw`), replayed
   on next open after an unclean shutdown. `flush`/`close` compresses dirty buckets and compacts
   dead blobs; the swap is removed after a clean close.
@@ -21,10 +21,16 @@ ZenCanvas-Blood's native layer is written in **Blood** and built as one cdylib,
 
 ## 2. Native MC 26.1.2 noise & density-slice tape evaluator
 
-`src/noise/{abi,bank,eval,math,program,raw,reader}.blood` exports `cs_noise_*` / `cs_wg_*`:
+`src/noise/{abi,bank,divine,eval,math,program,raw,reader}.blood` exports `cs_noise_*` / `cs_wg_*`:
 immutable noise bank, compiled density tape, one-call slice evaluation with lazy per-Y memoization,
-DAG sharing, `RANGE_CHOICE` short-circuit and zero allocation during eval. Bit-exact `double` math
-(Blood emits `-ffp-contract=off`).
+DAG sharing, `RANGE_CHOICE` short-circuit and zero allocation during eval, plus DivineMC-inspired
+worldgen math exports (`cs_wg_biome_access_sample`, `cs_wg_biome_access_batch`,
+`cs_wg_aquifer_refresh_dist`, `cs_wg_biome_search_tree_calc_args`).
+
+## 3. Native CNBT slab codec
+
+`src/nbt/{abi,codec,types}.blood` exports `cs_nbt_abi_version`, `cs_nbt_decode`, and `cs_nbt_encode`
+(zero native allocation, caller-owned flat slab, modified UTF-8 validation, max depth 512).
 
 Native noise is always enabled when `libcanvas_stream` is loaded (no toggle flag).
 - `-Dcanvas.stream.noise.verify=true` debug dual-run.
@@ -32,9 +38,9 @@ Native noise is always enabled when `libcanvas_stream` is loaded (no toggle flag
 ## Layout / build
 
 - `package.blood` — `zencanvas.blood.native`
-- `src/region/`, `src/noise/` — modular Blood implementations
+- `src/region/`, `src/noise/`, `src/nbt/` — modular Blood implementations
 - `include/canvas_stream_abi.h` — versioned C ABI
-- `smoke/RegionStreamSmoke.java`, `smoke/NoiseParitySmoke.java` — CI smoke/parity tests
+- `smoke/RegionStreamSmoke.java`, `smoke/NoiseParitySmoke.java`, `smoke/NbtStreamSmoke.java`, `smoke/DivineWorldgenSmoke.java` — CI smoke/parity tests
 - `build.sh` — `blood build zencanvas.blood.native --emit cdylib --release`
 
 Needs Blood (`https://github.com/anomalyco/blood`, default `~/.blood/bin/blood` or `BLOOD_BIN`) and
