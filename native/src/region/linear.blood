@@ -431,6 +431,8 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
+            let lrc: i32 = linear_ensure_loaded(mut r, b.to_u32())
+            if lrc != CS_OK { return lrc }
             let raw_len: u64 = 64u64 * 8u64
             let s: u64 = 0u64
             while s < LINEAR_SLOTS_PER_BUCKET {
