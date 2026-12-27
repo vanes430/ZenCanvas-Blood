@@ -25,11 +25,11 @@ scheduler, `-Xms4G -Xmx4G -XX:+AlwaysPreTouch -XX:+UseParallelGC`,
 
 | Metric | Original 26.1.2 | ZenCanvas-Blood B_LINEAR | Result |
 |---|---:|---:|---|
-| Fresh — wall | 146.20 s | **140.01 s** | Blood faster by 6.19 s |
-| Fresh — wall CPS | 430.9 | **450.0** | Blood ahead by 19.1 CPS |
-| Fresh region size | 580.9 MB | **391.5 MB** | Blood saves 189.4 MB |
-| Force-load — wall | 17.13 s | **14.67 s** | Blood faster by 2.46 s |
-| Force-load — wall CPS | 3,677 | **4,294** | Blood ahead by 617 CPS |
+| Fresh — wall | 146.20 s | **133.08 s** | Blood faster by 13.12 s |
+| Fresh — wall CPS | 430.9 | **473.4** | Blood ahead by 42.5 CPS |
+| Fresh region size | 580.9 MB | **391.48 MB** | Blood saves 189.42 MB |
+| Force-load — wall | 17.13 s | **16.53 s** | Blood faster by 0.60 s |
+| Force-load — wall CPS | 3,677 | **3,811** (4,023.8 live) | Blood ahead by 134 CPS |
 | Errors | 0 | 0 | None on both sides |
 
 ### Build & Run
