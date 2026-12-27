@@ -1,26 +1,25 @@
 --- a/net/minecraft/world/level/levelgen/SurfaceSystem.java
 +++ b/net/minecraft/world/level/levelgen/SurfaceSystem.java
-@@ -333,8 +_,22 @@
+@@ -333,8 +_,21 @@
          }
      }
  
-+    // Canvas start - cache last y-independent clay band offset per (worldX, worldZ) column
-+    private int canvas$lastBandX = Integer.MIN_VALUE;
-+    private int canvas$lastBandZ = Integer.MIN_VALUE;
-+    private int canvas$lastBandOffset;
++    // Canvas start - thread-local cache for y-independent clay band offset per (worldX, worldZ) column
++    private final ThreadLocal<int[]> canvas$lastBand = ThreadLocal.withInitial(() -> new int[]{Integer.MIN_VALUE, Integer.MIN_VALUE, 0});
 +
      protected BlockState getBand(final int worldX, final int y, final int worldZ) {
 -        int offset = (int)Math.round(this.clayBandsOffsetNoise.getValue(worldX, 0.0, worldZ) * 4.0);
++        final int[] cache = this.canvas$lastBand.get();
 +        int offset;
-+        if (worldX == this.canvas$lastBandX && worldZ == this.canvas$lastBandZ) {
-+            offset = this.canvas$lastBandOffset;
++        if (worldX == cache[0] && worldZ == cache[1]) {
++            offset = cache[2];
 +        } else {
 +            offset = (int)Math.round(this.clayBandsOffsetNoise.getValue(worldX, 0.0, worldZ) * 4.0);
-+            this.canvas$lastBandX = worldX;
-+            this.canvas$lastBandZ = worldZ;
-+            this.canvas$lastBandOffset = offset;
++            cache[0] = worldX;
++            cache[1] = worldZ;
++            cache[2] = offset;
 +        }
          return this.clayBands[(y + offset + this.clayBands.length) % this.clayBands.length];
      }
-+    // Canvas end - cache last y-independent clay band offset per (worldX, worldZ) column
++    // Canvas end - thread-local cache for y-independent clay band offset per (worldX, worldZ) column
  }

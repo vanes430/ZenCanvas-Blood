@@ -83,17 +83,17 @@
          this.fullNoiseDensity = fullNoiseValue;
          builder.add(context -> this.aquifer.computeSubstance(context, fullNoiseValue.compute(context)));
          if (settings.oreVeinsEnabled()) {
-@@ -166,15 +_,25 @@
+@@ -166,15 +_,38 @@
      }
  
      protected Climate.Sampler cachedClimateSampler(final NoiseRouter noises, final List<Climate.ParameterPoint> spawnTarget) {
-+        // Canvas start - native noise tape cache + 2D cache for y-invariant climate noises
++        // Canvas start - native noise tape cache + 2D cache for strictly y-independent climate noises
 +        DensityFunction temp = noises.temperature().mapAll(this.canvas$wrapVisitor);
 +        DensityFunction veg = noises.vegetation().mapAll(this.canvas$wrapVisitor);
-+        if (temp instanceof DensityFunctions.ShiftedNoise sn && sn.yScale() == 0.0) {
++        if (temp instanceof DensityFunctions.ShiftedNoise sn && canvas$isYIndependentShiftedNoise(sn)) {
 +            temp = new NoiseChunk.Cache2D(temp);
 +        }
-+        if (veg instanceof DensityFunctions.ShiftedNoise sn && sn.yScale() == 0.0) {
++        if (veg instanceof DensityFunctions.ShiftedNoise sn && canvas$isYIndependentShiftedNoise(sn)) {
 +            veg = new NoiseChunk.Cache2D(veg);
 +        }
          return new Climate.Sampler(
@@ -111,7 +111,20 @@
 +            noises.ridges().mapAll(this.canvas$wrapVisitor),
              spawnTarget
          );
-+        // Canvas end - native noise tape cache + 2D cache for y-invariant climate noises
++        // Canvas end - native noise tape cache + 2D cache for strictly y-independent climate noises
++    }
++
++    private static boolean canvas$isYIndependentShiftedNoise(final DensityFunctions.ShiftedNoise sn) {
++        return sn.yScale() == 0.0
++            && canvas$isYIndependentShift(sn.shiftX())
++            && canvas$isYIndependentShift(sn.shiftY())
++            && canvas$isYIndependentShift(sn.shiftZ());
++    }
++
++    private static boolean canvas$isYIndependentShift(final DensityFunction fn) {
++        return fn instanceof DensityFunctions.Constant
++            || fn instanceof DensityFunctions.ShiftA
++            || fn instanceof DensityFunctions.ShiftB;
      }
  
      protected @Nullable BlockState getInterpolatedState() {
