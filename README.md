@@ -6,13 +6,15 @@ evaluator.
 
 ## Project Info
 
-- **Native Blood library** (`native/`, package `zencanvas.blood.native`):
-  - native noise and density-slice tape evaluator, **22,496 bit-exact** comparisons vs Java
-  - native **B_LINEAR** region backend (hardcoded; no Anvil/zlib fallback backend)
+- **Native Blood library** (`native/`, package `zencanvas.blood.native`, ~2,629+ LOC):
+  - native noise and density-slice tape evaluator (`f32 sample_and_lerp` + zero-copy `Improved` pointer math; **1.55x** faster than Java in `NoiseParitySmoke` microbench, **22,496** comparisons with `1e-3` tolerance and non-finite mismatch guard)
+  - native **B_LINEAR** region backend (hardcoded; no Anvil/zlib fallback backend, `region-file-compression` ignored)
+  - native **CNBT** flat-slab codec (`cs_nbt_*`: zero-allocation validator + modified UTF-8 check + round-trip encode) with safe Panama FFM bridge (`NbtStreamNative.java`)
 - **B_LINEAR storage**: `r.X.Z.b_linear`, 16×64 chunk buckets, Zstd compression via Blood
-  `std.compress.zstd`, raw NBT payloads staged through `.b_linear.swp`, auto-compaction on close.
+  `std.compress.zstd`, raw NBT payloads staged through `.b_linear.swp`, coalesced single-write header flush, reusable compaction buffer, auto-compaction on close, swap journal preserved on failed close.
 - **Chunk-load optimizations**: single-pass block counting, palette remap cache, fast chunk-read
-  stream, exact-buffer FFM region reads, parallel region close.
+  stream, single-call 64 KiB thread-local FFM region reads, fast-path `has_linear_locked`, `r.data` pre-reserve on bucket load, parallel region close.
+- **Compatibility verified**: **Worlds 4.6.1** (`worlds:testworld` fresh + force-load, 31 `.b_linear` files, 0 errors), clean restart verified across 109 `.b_linear` files (123.32 MB, 0 bad `BLIN`, 0 `.swp`, 0 `.mca`).
 - **Base: Minecraft 26.1.2** (do not port 26.4-only APIs or legacy Linear formats).
 
 ### Benchmark (Chunky radius 2000 = 63,001 chunks)
@@ -49,7 +51,7 @@ Requires **Blood 0.0.23+** (`https://github.com/anomalyco/blood`, default `~/.bl
 ```
 
 Native build only: `bash native/build.sh /tmp/canvas-native`. See `native/README.md` for the native
-layer and `native/smoke/` for the smoke tests (`RegionStreamSmoke`, `NoiseParitySmoke`).
+layer and `native/smoke/` for the smoke tests (`RegionStreamSmoke`, `NoiseParitySmoke`, `NbtStreamSmoke`).
 
 **Storage note:** ZenCanvas-Blood hardcodes **B_LINEAR**; old `.mca` worlds are not converted or
 read in this mode (back them up first). A clean shutdown flushes and compacts; an unclean crash replays the journaled `.swp` on next open. Native noise and B_LINEAR are both always enabled; B_LINEAR is the only
