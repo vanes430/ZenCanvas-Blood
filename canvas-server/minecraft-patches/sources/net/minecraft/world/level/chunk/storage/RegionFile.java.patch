@@ -1,10 +1,11 @@
 --- a/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/net/minecraft/world/level/chunk/storage/RegionFile.java
-@@ -45,6 +_,7 @@
+@@ -45,6 +_,8 @@
      private final IntBuffer timestamps;
      @VisibleForTesting
      protected final RegionBitmap usedSectors = new RegionBitmap();
-+    private long canvas$nativeHandle; // Canvas - native region streaming
++    private final java.util.concurrent.atomic.AtomicLong canvas$nativeHandle = new java.util.concurrent.atomic.AtomicLong(); // Canvas - native region streaming
++    private final java.lang.ref.Cleaner.Cleanable canvas$nativeCleanable; // Canvas - native region streaming
  
      // Paper start - Attempt to recalculate regionfile header if it is corrupt
      private static long roundToSectors(long bytes) {
@@ -13,7 +14,7 @@
  
      public boolean recalculateHeader() throws IOException {
 +        // Canvas start - native region streaming
-+        if (this.canvas$nativeHandle != 0L) {
++        if (this.canvas$nativeHandle.get() != 0L) {
 +            return false;
 +        }
 +        // Canvas end - native region streaming
@@ -31,7 +32,7 @@
  
          return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData(
              data, ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
-@@ -437,96 +_,15 @@
+@@ -437,96 +_,17 @@
          this.offsets.limit(1024);
          this.header.position(4096);
          this.timestamps = this.header.asIntBuffer();
@@ -131,18 +132,21 @@
 -            // Paper end
 -        }
 +        this.file = null;
-+        this.canvas$nativeHandle = io.canvasmc.canvas.stream.RegionStreamNative.open(path, externalFileDir, sync, version.getId());
++        final long nativeHandle = io.canvasmc.canvas.stream.RegionStreamNative.open(path, externalFileDir, sync, version.getId());
++        this.canvas$nativeHandle.set(nativeHandle);
++        this.canvas$nativeCleanable = io.canvasmc.canvas.stream.RegionStreamNative.registerCleaner(this, this.canvas$nativeHandle);
      }
  
      public Path getPath() {
-@@ -563,6 +_,19 @@
+@@ -563,6 +_,20 @@
      }
  
      public synchronized @Nullable DataInputStream getChunkDataInputStream(final ChunkPos pos) throws IOException {
 +        // Canvas start - native region streaming
-+        if (this.canvas$nativeHandle != 0L) {
++        final long handle = this.canvas$nativeHandle.get();
++        if (handle != 0L) {
 +            final io.canvasmc.canvas.stream.RegionStreamNative.ChunkData data =
-+                io.canvasmc.canvas.stream.RegionStreamNative.read(this.canvas$nativeHandle, pos.x(), pos.z());
++                io.canvasmc.canvas.stream.RegionStreamNative.read(handle, pos.x(), pos.z());
 +            if (data == null) {
 +                return null;
 +            }
@@ -155,19 +159,20 @@
          int offset = this.getOffset(pos);
          if (offset == 0) {
              return null;
-@@ -721,6 +_,11 @@
+@@ -721,6 +_,12 @@
      }
  
      public boolean doesChunkExist(final ChunkPos pos) {
 +        // Canvas start - native region streaming
-+        if (this.canvas$nativeHandle != 0L) {
-+            return io.canvasmc.canvas.stream.RegionStreamNative.chunkExists(this.canvas$nativeHandle, pos.x(), pos.z());
++        final long handle = this.canvas$nativeHandle.get();
++        if (handle != 0L) {
++            return io.canvasmc.canvas.stream.RegionStreamNative.chunkExists(handle, pos.x(), pos.z());
 +        }
 +        // Canvas end - native region streaming
          int offset = this.getOffset(pos);
          if (offset == 0) {
              return false;
-@@ -770,14 +_,28 @@
+@@ -770,14 +_,36 @@
      }
  
      public DataOutputStream getChunkDataOutputStream(final ChunkPos pos) throws IOException {
@@ -179,8 +184,12 @@
  
      public void flush() throws IOException {
 +        // Canvas start - native region streaming
-+        if (this.canvas$nativeHandle != 0L) {
-+            io.canvasmc.canvas.stream.RegionStreamNative.flush(this.canvas$nativeHandle);
++        final long handle = this.canvas$nativeHandle.get();
++        if (handle != 0L) {
++            io.canvasmc.canvas.stream.RegionStreamNative.flush(handle);
++            return;
++        }
++        if (this.file == null) {
 +            return;
 +        }
 +        // Canvas end - native region streaming
@@ -189,57 +198,77 @@
  
      public void clear(final ChunkPos pos) throws IOException {
 +        // Canvas start - native region streaming
-+        if (this.canvas$nativeHandle != 0L) {
-+            io.canvasmc.canvas.stream.RegionStreamNative.clear(this.canvas$nativeHandle, pos.x(), pos.z());
++        final long handle = this.canvas$nativeHandle.get();
++        if (handle != 0L) {
++            io.canvasmc.canvas.stream.RegionStreamNative.clear(handle, pos.x(), pos.z());
++            return;
++        }
++        if (this.file == null) {
 +            return;
 +        }
 +        // Canvas end - native region streaming
          int offsetIndex = getOffsetIndex(pos);
          int offset = this.offsets.get(offsetIndex);
          if (offset != 0) {
-@@ -790,6 +_,21 @@
+@@ -790,6 +_,25 @@
      }
  
      public synchronized void write(final ChunkPos pos, final ByteBuffer data) throws IOException {
 +        // Canvas start - native region streaming
-+        if (this.canvas$nativeHandle != 0L) {
++        final long handle = this.canvas$nativeHandle.get();
++        if (handle != 0L) {
 +            if (data.hasArray()) {
 +                final int offset = data.arrayOffset() + data.position();
 +                final int length = data.remaining();
-+                io.canvasmc.canvas.stream.RegionStreamNative.write(this.canvas$nativeHandle, pos.x(), pos.z(), data.array(), offset, length);
++                io.canvasmc.canvas.stream.RegionStreamNative.write(handle, pos.x(), pos.z(), data.array(), offset, length);
 +            } else {
 +                final ByteBuffer dup = data.duplicate();
 +                final byte[] bytes = new byte[dup.remaining()];
 +                dup.get(bytes);
-+                io.canvasmc.canvas.stream.RegionStreamNative.write(this.canvas$nativeHandle, pos.x(), pos.z(), bytes);
++                io.canvasmc.canvas.stream.RegionStreamNative.write(handle, pos.x(), pos.z(), bytes);
 +            }
 +            return;
++        }
++        if (this.file == null) {
++            throw new IOException("RegionFile already closed: " + this.path);
 +        }
 +        // Canvas end - native region streaming
          int offsetIndex = getOffsetIndex(pos);
          int offset = this.offsets.get(offsetIndex);
          int sectorNumber = getSectorNumber(offset);
-@@ -860,6 +_,11 @@
+@@ -860,6 +_,15 @@
      }
  
      public boolean hasChunk(final ChunkPos pos) {
 +        // Canvas start - native region streaming
-+        if (this.canvas$nativeHandle != 0L) {
-+            return io.canvasmc.canvas.stream.RegionStreamNative.hasChunk(this.canvas$nativeHandle, pos.x(), pos.z());
++        final long handle = this.canvas$nativeHandle.get();
++        if (handle != 0L) {
++            return io.canvasmc.canvas.stream.RegionStreamNative.hasChunk(handle, pos.x(), pos.z());
++        }
++        if (this.file == null) {
++            return false;
 +        }
 +        // Canvas end - native region streaming
          return this.getOffset(pos) != 0;
      }
  
-@@ -869,6 +_,14 @@
+@@ -868,7 +_,21 @@
+     }
  
      @Override
-     public void close() throws IOException {
+-    public void close() throws IOException {
++    public synchronized void close() throws IOException {
 +        // Canvas start - native region streaming
-+        if (this.canvas$nativeHandle != 0L) {
-+            final long handle = this.canvas$nativeHandle;
-+            this.canvas$nativeHandle = 0L;
-+            io.canvasmc.canvas.stream.RegionStreamNative.close(handle);
++        final long handle = this.canvas$nativeHandle.getAndSet(0L);
++        if (handle != 0L) {
++            try {
++                io.canvasmc.canvas.stream.RegionStreamNative.close(handle);
++            } finally {
++                this.canvas$nativeCleanable.clean();
++            }
++            return;
++        }
++        if (this.file == null) {
 +            return;
 +        }
 +        // Canvas end - native region streaming

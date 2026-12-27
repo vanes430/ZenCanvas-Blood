@@ -9,6 +9,7 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.ref.Cleaner;
+import java.lang.ref.WeakReference;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -18,6 +19,7 @@ import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Panama FFM bridge to the native MC 26.1.2 noise & density-slice tape evaluator in
@@ -252,14 +254,16 @@ public final class NoiseNative {
             return ERR_TOO_LARGE;
         }
 
-        if (s.flatOwner != flatCaches || s.packedFlatSize != flatSize || s.packedFlatCount != flatCount) {
+        final double[][] lastFlatOwner = s.flatOwner == null ? null : s.flatOwner.get();
+        if (lastFlatOwner != flatCaches || s.packedFlatSize != flatSize || s.packedFlatCount != flatCount) {
             if (flatCount > 0) {
                 if (neededFlat > s.flatCapacity) {
                     long newCapacity = Math.max(neededFlat, Math.max(256L, s.flatCapacity * 2L));
                     if (newCapacity > (Integer.MAX_VALUE / 8L)) {
                         return ERR_TOO_LARGE;
                     }
-                    s.flatCaches = s.arena.allocate(newCapacity * 8L);
+                    // Each buffer uses its own auto arena so replaced segments and exited threads free native memory.
+                    s.flatCaches = Arena.ofAuto().allocate(newCapacity * 8L);
                     s.flatCapacity = newCapacity;
                 }
                 int planeInt = (int) plane;
@@ -271,7 +275,7 @@ public final class NoiseNative {
                     MemorySegment.copy(values, 0, s.flatCaches, ValueLayout.JAVA_DOUBLE, (long) i * plane * 8L, planeInt);
                 }
             }
-            s.flatOwner = flatCaches;
+            s.flatOwner = flatCaches == null ? null : new WeakReference<>(flatCaches);
             s.packedFlatSize = flatSize;
             s.packedFlatCount = flatCount;
         }
@@ -281,7 +285,7 @@ public final class NoiseNative {
             if (newCapacity > (Integer.MAX_VALUE / 8L)) {
                 return ERR_TOO_LARGE;
             }
-            s.out = s.arena.allocate(newCapacity * 8L);
+            s.out = Arena.ofAuto().allocate(newCapacity * 8L);
             s.outCapacity = newCapacity;
         }
 
@@ -290,7 +294,7 @@ public final class NoiseNative {
             if (newCapacity > Integer.MAX_VALUE) {
                 return ERR_TOO_LARGE;
             }
-            s.work = s.arena.allocate(newCapacity);
+            s.work = Arena.ofAuto().allocate(newCapacity);
             s.workCapacity = newCapacity;
         }
 
@@ -400,16 +404,15 @@ public final class NoiseNative {
     }
 
     private static final class Scratch {
-        // Scratch is ThreadLocal: a confined arena's segments skip the SharedSession acquire/release
-        // CAS that Arena.ofAuto() performs on every FFM downcall across worker threads.
-        final Arena arena = Arena.ofConfined();
+        // Each segment is backed by its own Arena.ofAuto() so capacity growth frees old buffers
+        // and terminated worker threads never leak native memory.
         MemorySegment out = MemorySegment.NULL;
         long outCapacity;
         MemorySegment flatCaches = MemorySegment.NULL;
         long flatCapacity;
         MemorySegment work = MemorySegment.NULL;
         long workCapacity;
-        double[][] flatOwner;
+        WeakReference<double[][]> flatOwner;
         int packedFlatSize = -1;
         int packedFlatCount = -1;
     }
@@ -466,6 +469,7 @@ public final class NoiseNative {
 
         private static final class Cleanup implements Runnable {
             final AtomicLong bankHandle;
+            final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
             private final ArrayList<Long> programs = new ArrayList<>();
 
             private Cleanup(final long handle) {
@@ -482,19 +486,25 @@ public final class NoiseNative {
 
             @Override
             public void run() {
-                final Long[] pending;
-                synchronized (this) {
-                    pending = this.programs.toArray(new Long[0]);
-                    this.programs.clear();
-                }
-                for (Long program : pending) {
-                    if (program != null && program != 0L) {
-                        NoiseNative.destroyProgram(program);
+                final ReentrantReadWriteLock.WriteLock writeLock = this.lock.writeLock();
+                writeLock.lock();
+                try {
+                    final Long[] pending;
+                    synchronized (this) {
+                        pending = this.programs.toArray(new Long[0]);
+                        this.programs.clear();
                     }
-                }
-                long bank = this.bankHandle.getAndSet(0L);
-                if (bank != 0L) {
-                    NoiseNative.destroyBank(bank);
+                    long bank = this.bankHandle.getAndSet(0L);
+                    for (Long program : pending) {
+                        if (program != null && program != 0L) {
+                            NoiseNative.destroyProgram(program);
+                        }
+                    }
+                    if (bank != 0L) {
+                        NoiseNative.destroyBank(bank);
+                    }
+                } finally {
+                    writeLock.unlock();
                 }
             }
         }
@@ -542,13 +552,23 @@ public final class NoiseNative {
             final double[] out,
             final int n
         ) {
-            return NoiseNative.evalSlice(
-                this.bank.handle(), this.handle, this.scratchBytes,
-                flatCaches, flatSize,
-                firstNoiseX, firstNoiseZ,
-                blockX, blockZ, y0, dy,
-                out, n
-            );
+            final ReentrantReadWriteLock.ReadLock readLock = this.bank.cleanup.lock.readLock();
+            readLock.lock();
+            try {
+                final long bankHandle = this.bank.handle();
+                if (bankHandle == 0L || this.handle == 0L) {
+                    return ERR_INVALID_ARG;
+                }
+                return NoiseNative.evalSlice(
+                    bankHandle, this.handle, this.scratchBytes,
+                    flatCaches, flatSize,
+                    firstNoiseX, firstNoiseZ,
+                    blockX, blockZ, y0, dy,
+                    out, n
+                );
+            } finally {
+                readLock.unlock();
+            }
         }
     }
 }

@@ -55,6 +55,114 @@ public final class RegionStreamSmoke {
             throw new AssertionError("data present after reopen");
         }
         RegionStreamNative.close(handle2);
+
+        // Crash-recovery regression test:
+        // Save chunks A (0,0) and B (1,0) in bucket 0, flush (truncating .swp), update A in .swp,
+        // simulate an unclean crash by snapshotting master + .swp, reopen and close WITHOUT reading
+        // bucket 0, then reopen again and verify both updated A and untouched B survive.
+        Path livePath = dir.resolve("r.1.0.b_linear");
+        Path liveSwap = dir.resolve("r.1.0.b_linear.swp");
+        Path crashPath = dir.resolve("r.2.0.b_linear");
+        Path crashSwap = dir.resolve("r.2.0.b_linear.swp");
+        byte[] chunkA1 = new byte[1024];
+        byte[] chunkB = new byte[1024];
+        byte[] chunkA2 = new byte[1536];
+        new Random(11).nextBytes(chunkA1);
+        new Random(12).nextBytes(chunkB);
+        new Random(13).nextBytes(chunkA2);
+
+        long hCrash = RegionStreamNative.open(livePath, dir, false, 2);
+        try {
+            RegionStreamNative.write(hCrash, 0, 0, wrapRecord(chunkA1, 2));
+            RegionStreamNative.write(hCrash, 1, 0, wrapRecord(chunkB, 2));
+            RegionStreamNative.flush(hCrash);
+            if (Files.size(liveSwap) != 0L) {
+                throw new AssertionError("swap journal not truncated after flush: " + Files.size(liveSwap));
+            }
+            RegionStreamNative.write(hCrash, 0, 0, wrapRecord(chunkA2, 2));
+            Files.copy(livePath, crashPath);
+            Files.copy(liveSwap, crashSwap);
+        } finally {
+            RegionStreamNative.close(hCrash);
+        }
+
+        // Reopen crashed files and immediately close without reading bucket 0
+        long hRecovered = RegionStreamNative.open(crashPath, dir, false, 2);
+        RegionStreamNative.close(hRecovered);
+
+        // Reopen after recovery flush and verify both A' and B are intact
+        long hVerify = RegionStreamNative.open(crashPath, dir, false, 2);
+        try {
+            RegionStreamNative.ChunkData gotA = RegionStreamNative.read(hVerify, 0, 0);
+            RegionStreamNative.ChunkData gotB = RegionStreamNative.read(hVerify, 1, 0);
+            if (gotA == null || !Arrays.equals(gotA.payload(), chunkA2)) {
+                throw new AssertionError("updated chunk A lost during crash recovery");
+            }
+            if (gotB == null || !Arrays.equals(gotB.payload(), chunkB)) {
+                throw new AssertionError("untouched chunk B lost during crash recovery");
+            }
+        } finally {
+            RegionStreamNative.close(hVerify);
+        }
+
+        // Complete-journal recovery test with an unreadable/corrupt master bucket blob:
+        // Write all 64 slots of bucket 0 into .swp, snapshot, corrupt the master bucket blob,
+        // reopen, flush/close, and verify all 64 chunks survive recovery.
+        Path fullLivePath = dir.resolve("r.3.0.b_linear");
+        Path fullLiveSwap = dir.resolve("r.3.0.b_linear.swp");
+        Path corruptPath = dir.resolve("r.4.0.b_linear");
+        Path corruptSwap = dir.resolve("r.4.0.b_linear.swp");
+        byte[][] all64 = new byte[64][];
+        Random rng64 = new Random(99);
+        long hFull = RegionStreamNative.open(fullLivePath, dir, false, 2);
+        try {
+            // Seed a valid master bucket first, then overwrite all 64 slots in the journal.
+            byte[] seedChunk = new byte[512];
+            rng64.nextBytes(seedChunk);
+            RegionStreamNative.write(hFull, 0, 0, wrapRecord(seedChunk, 2));
+            RegionStreamNative.flush(hFull);
+            for (int idx = 0; idx < 64; idx++) {
+                all64[idx] = new byte[256 + idx];
+                rng64.nextBytes(all64[idx]);
+                RegionStreamNative.write(hFull, idx & 31, idx >> 5, wrapRecord(all64[idx], 2));
+            }
+            byte[] masterBytes = Files.readAllBytes(fullLivePath);
+            // Corrupt compressed payload bytes after the 512-byte BLIN header.
+            for (int off = 512; off < masterBytes.length; off++) {
+                masterBytes[off] = (byte) 0xFF;
+            }
+            Files.write(corruptPath, masterBytes);
+            Files.copy(fullLiveSwap, corruptSwap);
+        } finally {
+            RegionStreamNative.close(hFull);
+        }
+
+        long hRecoverFull = RegionStreamNative.open(corruptPath, dir, false, 2);
+        RegionStreamNative.close(hRecoverFull);
+
+        long hVerifyFull = RegionStreamNative.open(corruptPath, dir, false, 2);
+        try {
+            for (int idx = 0; idx < 64; idx++) {
+                RegionStreamNative.ChunkData got = RegionStreamNative.read(hVerifyFull, idx & 31, idx >> 5);
+                if (got == null || !Arrays.equals(got.payload(), all64[idx])) {
+                    throw new AssertionError("complete-journal recovery failed at slot " + idx);
+                }
+            }
+        } finally {
+            RegionStreamNative.close(hVerifyFull);
+        }
         System.out.println("RegionStreamSmoke OK (b_linear=" + Files.size(path) + " bytes)");
+    }
+
+    private static byte[] wrapRecord(byte[] payload, int versionId) {
+        byte[] rec = new byte[5 + payload.length];
+        int sl = payload.length + 1;
+        rec[0] = (byte) (sl >> 24);
+        rec[1] = (byte) (sl >> 16);
+        rec[2] = (byte) (sl >> 8);
+        rec[3] = (byte) sl;
+        rec[4] = (byte) versionId;
+        System.arraycopy(payload, 0, rec, 5, payload.length);
+        return rec;
     }
 }
