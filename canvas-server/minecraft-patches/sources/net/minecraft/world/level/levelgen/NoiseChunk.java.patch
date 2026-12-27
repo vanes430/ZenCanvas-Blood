@@ -83,11 +83,19 @@
          this.fullNoiseDensity = fullNoiseValue;
          builder.add(context -> this.aquifer.computeSubstance(context, fullNoiseValue.compute(context)));
          if (settings.oreVeinsEnabled()) {
-@@ -166,15 +_,17 @@
+@@ -166,15 +_,38 @@
      }
  
      protected Climate.Sampler cachedClimateSampler(final NoiseRouter noises, final List<Climate.ParameterPoint> spawnTarget) {
-+        // Canvas start - native noise tape cache
++        // Canvas start - native noise tape cache + 2D cache for strictly y-independent climate noises
++        DensityFunction temp = noises.temperature().mapAll(this.canvas$wrapVisitor);
++        DensityFunction veg = noises.vegetation().mapAll(this.canvas$wrapVisitor);
++        if (temp instanceof DensityFunctions.ShiftedNoise sn && canvas$isYIndependentShiftedNoise(sn)) {
++            temp = new NoiseChunk.Cache2D(temp);
++        }
++        if (veg instanceof DensityFunctions.ShiftedNoise sn && canvas$isYIndependentShiftedNoise(sn)) {
++            veg = new NoiseChunk.Cache2D(veg);
++        }
          return new Climate.Sampler(
 -            noises.temperature().mapAll(this::wrap),
 -            noises.vegetation().mapAll(this::wrap),
@@ -95,15 +103,28 @@
 -            noises.erosion().mapAll(this::wrap),
 -            noises.depth().mapAll(this::wrap),
 -            noises.ridges().mapAll(this::wrap),
-+            noises.temperature().mapAll(this.canvas$wrapVisitor),
-+            noises.vegetation().mapAll(this.canvas$wrapVisitor),
++            temp,
++            veg,
 +            noises.continents().mapAll(this.canvas$wrapVisitor),
 +            noises.erosion().mapAll(this.canvas$wrapVisitor),
 +            noises.depth().mapAll(this.canvas$wrapVisitor),
 +            noises.ridges().mapAll(this.canvas$wrapVisitor),
              spawnTarget
          );
-+        // Canvas end - native noise tape cache
++        // Canvas end - native noise tape cache + 2D cache for strictly y-independent climate noises
++    }
++
++    private static boolean canvas$isYIndependentShiftedNoise(final DensityFunctions.ShiftedNoise sn) {
++        return sn.yScale() == 0.0
++            && canvas$isYIndependentShift(sn.shiftX())
++            && canvas$isYIndependentShift(sn.shiftY())
++            && canvas$isYIndependentShift(sn.shiftZ());
++    }
++
++    private static boolean canvas$isYIndependentShift(final DensityFunction fn) {
++        return fn.minValue() == fn.maxValue()
++            || fn instanceof DensityFunctions.ShiftA
++            || fn instanceof DensityFunctions.ShiftB;
      }
  
      protected @Nullable BlockState getInterpolatedState() {

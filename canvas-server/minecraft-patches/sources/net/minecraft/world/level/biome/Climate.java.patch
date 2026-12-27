@@ -1,0 +1,44 @@
+--- a/net/minecraft/world/level/biome/Climate.java
++++ b/net/minecraft/world/level/biome/Climate.java
+@@ -416,9 +_,17 @@
+ 
+         abstract static class Node<T> {
+             protected final Climate.Parameter[] parameterSpace;
++            private final long[] minBounds;
++            private final long[] maxBounds;
+ 
+             protected Node(final List<Climate.Parameter> parameterSpace) {
+                 this.parameterSpace = parameterSpace.toArray(new Climate.Parameter[0]);
++                this.minBounds = new long[7];
++                this.maxBounds = new long[7];
++                for (int i = 0; i < 7; i++) {
++                    this.minBounds[i] = this.parameterSpace[i].min();
++                    this.maxBounds[i] = this.parameterSpace[i].max();
++                }
+             }
+ 
+             protected abstract Climate.RTree.Leaf<T> search(
+@@ -427,9 +_,22 @@
+ 
+             protected long distance(final long[] target) {
+                 long distance = 0L;
++                final long[] mins = this.minBounds;
++                final long[] maxs = this.maxBounds;
+ 
+                 for (int i = 0; i < 7; i++) {
+-                    distance += Mth.square(this.parameterSpace[i].distance(target[i]));
++                    final long t = target[i];
++                    final long max = maxs[i];
++                    final long min = mins[i];
++                    final long d;
++                    if (t > max) {
++                        d = t - max;
++                    } else if (t < min) {
++                        d = min - t;
++                    } else {
++                        d = 0L;
++                    }
++                    distance += d * d;
+                 }
+ 
+                 return distance;

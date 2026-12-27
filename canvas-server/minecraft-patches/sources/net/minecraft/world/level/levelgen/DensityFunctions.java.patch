@@ -23,6 +23,60 @@
  import net.minecraft.world.level.levelgen.synth.SimplexNoise;
  import org.slf4j.Logger;
  
+@@ -280,6 +_,11 @@
+         return new DensityFunctions.FindTopSurface(density, upperBound, lowerBound, stepSize);
+     }
+ 
++    // Canvas start - recursion-safe per-thread scratch stack for Ap2.ADD.fillArray
++    private static final ThreadLocal<double[][]> CANVAS$AP2_ADD_SCRATCH = ThreadLocal.withInitial(() -> new double[16][]);
++    private static final ThreadLocal<int[]> CANVAS$AP2_ADD_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
++    // Canvas end - recursion-safe per-thread scratch stack for Ap2.ADD.fillArray
++
+     private record Ap2(
+         @Override DensityFunctions.TwoArgumentSimpleFunction.Type type,
+         @Override DensityFunction argument1,
+@@ -304,12 +_,35 @@
+             this.argument1.fillArray(output, contextProvider);
+             switch (this.type) {
+                 case ADD:
+-                    double[] v2 = new double[output.length];
+-                    this.argument2.fillArray(v2, contextProvider);
+-
+-                    for (int i = 0; i < output.length; i++) {
+-                        output[i] += v2[i];
+-                    }
++                    // Canvas start - reuse per-thread scratch buffer in Ap2.ADD.fillArray
++                    final int len = output.length;
++                    final int[] depthRef = DensityFunctions.CANVAS$AP2_ADD_DEPTH.get();
++                    final int depth = depthRef[0];
++                    final double[][] stack = DensityFunctions.CANVAS$AP2_ADD_SCRATCH.get();
++                    final double[] v2;
++                    final boolean pooled = depth < stack.length;
++                    if (pooled) {
++                        double[] buf = stack[depth];
++                        if (buf == null || buf.length != len) {
++                            buf = new double[len];
++                            stack[depth] = buf;
++                        }
++                        v2 = buf;
++                        depthRef[0] = depth + 1;
++                    } else {
++                        v2 = new double[len];
++                    }
++                    try {
++                        this.argument2.fillArray(v2, contextProvider);
++                        for (int i = 0; i < len; i++) {
++                            output[i] += v2[i];
++                        }
++                    } finally {
++                        if (pooled) {
++                            depthRef[0] = depth;
++                        }
++                    }
++                    // Canvas end - reuse per-thread scratch buffer in Ap2.ADD.fillArray
+                     break;
+                 case MUL:
+                     for (int i = 0; i < output.length; i++) {
 @@ -776,7 +_,21 @@
          }
      }

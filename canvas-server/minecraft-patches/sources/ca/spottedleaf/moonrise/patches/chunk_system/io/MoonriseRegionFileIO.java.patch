@@ -154,6 +154,25 @@
      /**
       * Schedules a load to be executed asynchronously. This task will load all RegionFile types, and then call
       * {@code onComplete}. This is a bulk load operation, see {@link #loadDataAsync(ServerLevel, int, int, RegionFileType, BiConsumer, boolean)}
+@@ -1350,13 +_,16 @@
+                 this.value = value;
+                 this.throwable = throwable;
+ 
+-                BiConsumer<CompoundTag, Throwable> consumer;
+-                while ((consumer = this.callbacks.pollOrBlockAdds()) != null) {
++                BiConsumer<CompoundTag, Throwable> consumer = this.callbacks.pollOrBlockAdds();
++                while (consumer != null) {
++                    final BiConsumer<CompoundTag, Throwable> next = this.callbacks.pollOrBlockAdds();
+                     try {
++                        // Canvas - avoid deep CompoundTag.copy() for the last/only consumer
+                         consumer.accept(value == null ? null : value.copy(), throwable);
+                     } catch (final Throwable thr) {
+                         LOGGER.error("Callback " + ConcurrentUtil.genericToString(consumer) + " failed to handle chunk data (read) for task " + task.toString(), thr);
+                     }
++                    consumer = next;
+                 }
+             }
+         }
 @@ -1431,6 +_,11 @@
          private final AreaDependentQueue regionIoQueue;
  
