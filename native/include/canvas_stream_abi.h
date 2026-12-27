@@ -278,6 +278,20 @@ CS_EXPORT int cs_nbt_encode(const uint8_t *slab, size_t slab_len,
                             uint8_t *wire, size_t wire_cap,
                             size_t *wire_len);
 
+/* DivineMC-inspired worldgen math exports (Blood native). */
+CS_EXPORT uint32_t cs_wg_biome_access_sample(int64_t seed, int32_t x, int32_t y, int32_t z);
+CS_EXPORT int32_t  cs_wg_biome_access_batch(int64_t seed, const int32_t *xs, const int32_t *ys,
+                                            const int32_t *zs, uint32_t *out, uint64_t n);
+CS_EXPORT int32_t  cs_wg_aquifer_refresh_dist(const uint16_t *packed_pos, uint32_t *res,
+                                              int32_t start_x, int32_t start_y, int32_t start_z,
+                                              int32_t size_x, int32_t size_z,
+                                              int32_t x, int32_t y, int32_t z);
+CS_EXPORT uint32_t cs_wg_biome_search_tree_calc_args(const uint8_t *nodes, uint32_t nodes_c,
+                                                     uint32_t tree_depth,
+                                                     int16_t p0, int16_t p1, int16_t p2,
+                                                     int16_t p3, int16_t p4, int16_t p5,
+                                                     int16_t p6);
+
 #ifdef __cplusplus
 }
 #endif
