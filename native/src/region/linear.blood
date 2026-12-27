@@ -20,7 +20,9 @@ priv const LINEAR_HEADER_BYTES: u64 = 512u64
 priv const LINEAR_BUCKETS: u64 = 16u64
 priv const LINEAR_SLOTS_PER_BUCKET: u64 = 64u64
 priv const LINEAR_SLOT_COUNT: u64 = 1024u64
-/// Sanity cap for a decompressed bucket (prevents corrupt headers from forcing huge reads).
+/// Maximum uncompressed bucket size, enforced on both write and read. Flush refuses to commit a
+/// larger bucket (keeping the swap journal intact) so a region can never contain a bucket that
+/// reads would reject as corrupt.
 priv const LINEAR_MAX_RAW_BUCKET: u64 = 268_435_456u64
 /// Soft cap for the uncompressed in-memory read cache per open region when no buckets are dirty.
 priv const LINEAR_MAX_CACHE_BYTES: u64 = 16_777_216u64
@@ -48,6 +50,9 @@ priv struct LinearRegion {
     swap_fd: i32,
     swap_path: str,
     swap_size: u64,
+    /// Set only when a trapped call's lease is recovered; the original state was abandoned, so
+    /// every later operation fails cleanly until close retires the handle.
+    poisoned: bool,
 }
 
 priv fn linear_le32(buf: [u8], at: u64) -> u32 {
@@ -164,6 +169,7 @@ priv fn open_linear(
         swap_fd,
         swap_path,
         swap_size: 0u64,
+        poisoned: false,
     }
     let state = state
     if !linear_replay_swap(mut state) {
@@ -435,6 +441,24 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
         }
         return CS_OK
     }
+    // Preflight every dirty bucket before touching the master file: loading from the master and
+    // enforcing the same raw cap as read must reject the whole flush while nothing has been
+    // appended yet, otherwise repeated failed flushes/close would grow the file with dead blobs.
+    let pre: u64 = 0u64
+    while pre < LINEAR_BUCKETS {
+        if r.dirty[pre] != 0u8 {
+            let lrc: i32 = linear_ensure_loaded(mut r, pre.to_u32())
+            if lrc != CS_OK { return lrc }
+            let raw_len: u64 = 64u64 * 8u64
+            let ps: u64 = 0u64
+            while ps < LINEAR_SLOTS_PER_BUCKET {
+                raw_len += r.slot_len[pre * LINEAR_SLOTS_PER_BUCKET + ps].to_u64()
+                ps += 1u64
+            }
+            if raw_len > LINEAR_MAX_RAW_BUCKET { return CS_ERR_TOO_LARGE }
+        }
+        pre += 1u64
+    }
     // One reusable high-window encoder + buffers per flush call (not per open region handle).
     let opts: std.compress.zstd.EncodeOptions = std.compress.zstd.EncodeOptions {
         window_log: 18u64,
@@ -447,8 +471,6 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
-            let lrc: i32 = linear_ensure_loaded(mut r, b.to_u32())
-            if lrc != CS_OK { return lrc }
             let raw_len: u64 = 64u64 * 8u64
             let s: u64 = 0u64
             while s < LINEAR_SLOTS_PER_BUCKET {

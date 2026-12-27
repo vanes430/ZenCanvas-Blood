@@ -93,21 +93,11 @@ public final class NoiseParitySmoke {
 
     static void check(String what, double expected, double actual) {
         comparisons++;
-        if (Double.isNaN(expected) && Double.isNaN(actual)) {
-            return;
-        }
-        if (expected == actual) {
-            return;
-        }
-        if (!Double.isFinite(expected) || !Double.isFinite(actual)) {
+        long eb = Double.doubleToRawLongBits(expected);
+        long ab = Double.doubleToRawLongBits(actual);
+        if (eb != ab) {
             throw new AssertionError(what + ": expected " + expected + " (" + hex(expected)
-                + ") but got " + actual + " (" + hex(actual) + ") (non-finite mismatch)");
-        }
-        double diff = Math.abs(expected - actual);
-        double tol = 1e-3 * Math.max(1.0, Math.abs(expected));
-        if (!(diff <= tol)) {
-            throw new AssertionError(what + ": expected " + expected + " (" + hex(expected)
-                + ") but got " + actual + " (" + hex(actual) + ") diff=" + diff + " tol=" + tol);
+                + ") but got " + actual + " (" + hex(actual) + ")");
         }
     }
 
