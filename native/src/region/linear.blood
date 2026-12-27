@@ -439,9 +439,27 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
     }
     if !hdr_ok || !fsync_fd(r.fd) { return CS_ERR_IO }
     let cb: u64 = 0u64
+    let any_resident: bool = false
     while cb < LINEAR_BUCKETS {
-        if flushed[cb] != 0u8 { r.dirty[cb] = 0u8 }
+        if flushed[cb] != 0u8 {
+            r.dirty[cb] = 0u8
+            r.loaded[cb] = 0u8
+            let s: u64 = 0u64
+            while s < LINEAR_SLOTS_PER_BUCKET {
+                let idx: u64 = cb * LINEAR_SLOTS_PER_BUCKET + s
+                r.in_swap[idx] = 0u8
+                r.slot_off[idx] = 0u64
+                r.slot_len[idx] = 0u32
+                s += 1u64
+            }
+        }
+        if r.loaded[cb] != 0u8 || r.dirty[cb] != 0u8 {
+            any_resident = true
+        }
         cb += 1u64
+    }
+    if !any_resident {
+        r.data.clear()
     }
     CS_OK
 }
