@@ -71,6 +71,13 @@ CS_EXPORT int cs_region_clear(uint64_t handle, int32_t x, int32_t z);
 CS_EXPORT int cs_region_has(uint64_t handle, int32_t x, int32_t z);
 CS_EXPORT int cs_region_exists(uint64_t handle, int32_t x, int32_t z);
 CS_EXPORT int cs_region_flush(uint64_t handle);
+/*
+ * Recover a slot left TAKEN by a trapped scoped lease. MUST be called on the same native
+ * thread that observed the trap, before returning the error to callers. Publishes a poison
+ * IDLE state (or retires it when retire != 0) so other threads can close/retire it later.
+ * Returns CS_OK if the handle was TAKEN and recovered, CS_ERR_INVALID_ARG otherwise.
+ */
+CS_EXPORT int cs_region_recover(uint64_t handle, int retire);
 
 /* stat() without opening the region file; 1 if the path exists, 0 otherwise. */
 CS_EXPORT int cs_region_file_exists(const char *path);

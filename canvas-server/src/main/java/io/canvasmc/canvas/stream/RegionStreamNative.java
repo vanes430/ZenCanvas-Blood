@@ -47,6 +47,7 @@ public final class RegionStreamNative {
     private static final MethodHandle CLOSE;
     private static final MethodHandle FILE_EXISTS;
     private static final MethodHandle OPEN_LINEAR;
+    private static final MethodHandle RECOVER;
     private static final MethodHandle TRAP_CODE;
     private static final MethodHandle TRAP_MSG;
 
@@ -73,7 +74,7 @@ public final class RegionStreamNative {
     static {
         boolean ok = false;
         String status = "not loaded";
-        MethodHandle get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null, openLinear = null;
+        MethodHandle get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null, openLinear = null, recover = null;
         MethodHandle trapCode = null, trapMsg = null;
         try {
             Path path = resolveLibrary();
@@ -142,6 +143,10 @@ public final class RegionStreamNative {
                             find(lookup, "cs_region_open_linear"),
                             FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
                         );
+                        recover = LINKER.downcallHandle(
+                            find(lookup, "cs_region_recover"),
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT)
+                        );
                         ok = true;
                         status = "enabled (" + path.getFileName() + ", abi=" + version + ", format=b_linear)";
                     }
@@ -162,6 +167,7 @@ public final class RegionStreamNative {
         CLOSE = close;
         FILE_EXISTS = fileExists;
         OPEN_LINEAR = openLinear;
+        RECOVER = recover;
         TRAP_CODE = trapCode;
         TRAP_MSG = trapMsg;
     }
@@ -202,6 +208,26 @@ public final class RegionStreamNative {
         return trapDescription(TRAP_CODE, TRAP_MSG, operation);
     }
 
+    /**
+     * Reads the trap record (while the current thread still owns any TAKEN slot), then recovers
+     * that slot on this same native thread before returning the error. Cross-thread close workers
+     * can then claim the poison IDLE slot and retire it; a live BUSY box is left untouched.
+     */
+    private static String trapDescription(final String operation, final long handle, final boolean retire) {
+        String trap = trapDescription(operation);
+        if (trap != null && handle != 0L && RECOVER != null) {
+            try {
+                int rc = (int) RECOVER.invokeExact(handle, retire ? 1 : 0);
+                if (rc != OK) {
+                    trap += " [native trap recovery failed: " + rc + "]";
+                }
+            } catch (Throwable t) {
+                trap += " [native trap recovery threw: " + t + "]";
+            }
+        }
+        return trap;
+    }
+
     private static void checkTrap(final String operation) throws IOException {
         String trap = trapDescription(operation);
         if (trap != null) {
@@ -209,8 +235,15 @@ public final class RegionStreamNative {
         }
     }
 
-    private static void checkTrapUnchecked(final String operation) {
-        String trap = trapDescription(operation);
+    private static void checkTrap(final String operation, final long handle, final boolean retire) throws IOException {
+        String trap = trapDescription(operation, handle, retire);
+        if (trap != null) {
+            throw new IOException(trap);
+        }
+    }
+
+    private static void checkTrapUnchecked(final String operation, final long handle) {
+        String trap = trapDescription(operation, handle, false);
         if (trap != null) {
             throw new IllegalStateException(trap);
         }
@@ -234,7 +267,7 @@ public final class RegionStreamNative {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment p = arena.allocateFrom(path.toAbsolutePath().toString());
             int result = (int) FILE_EXISTS.invokeExact(p);
-            checkTrapUnchecked("cs_region_file_exists");
+            checkTrapUnchecked("cs_region_file_exists", 0L);
             return result != 0;
         } catch (Throwable t) {
             if (t instanceof IllegalStateException ise) {
@@ -322,7 +355,7 @@ public final class RegionStreamNative {
         } catch (Throwable t) {
             throw new IOException("cs_region_get failed", t);
         }
-        checkTrap("cs_region_get");
+        checkTrap("cs_region_get", handle, false);
         if (status == ERR_NOT_FOUND) {
             return null;
         }
@@ -364,7 +397,7 @@ public final class RegionStreamNative {
                 } catch (Throwable t) {
                     throw new IOException("cs_region_get failed", t);
                 }
-                checkTrap("cs_region_get");
+                checkTrap("cs_region_get", handle, false);
                 if (status == ERR_NOT_FOUND) {
                     return null;
                 }
@@ -410,7 +443,7 @@ public final class RegionStreamNative {
             } catch (Throwable t) {
                 throw new IOException("cs_region_put failed", t);
             }
-            checkTrap("cs_region_put");
+            checkTrap("cs_region_put", handle, false);
         } else {
             try (Arena tmp = Arena.ofConfined()) {
                 MemorySegment seg = tmp.allocate(length);
@@ -420,7 +453,7 @@ public final class RegionStreamNative {
                 } catch (Throwable t) {
                     throw new IOException("cs_region_put failed", t);
                 }
-                checkTrap("cs_region_put");
+                checkTrap("cs_region_put", handle, false);
             }
         }
         if (status != OK) {
@@ -435,7 +468,7 @@ public final class RegionStreamNative {
         } catch (Throwable t) {
             throw new IOException("cs_region_clear failed", t);
         }
-        checkTrap("cs_region_clear");
+        checkTrap("cs_region_clear", handle, false);
         if (status != OK) {
             throw new IOException("native region clear failed (" + status + ")");
         }
@@ -448,7 +481,7 @@ public final class RegionStreamNative {
         } catch (Throwable t) {
             throw new IllegalStateException("cs_region_has failed", t);
         }
-        checkTrapUnchecked("cs_region_has");
+        checkTrapUnchecked("cs_region_has", handle);
         return result != 0;
     }
 
@@ -459,7 +492,7 @@ public final class RegionStreamNative {
         } catch (Throwable t) {
             throw new IllegalStateException("cs_region_exists failed", t);
         }
-        checkTrapUnchecked("cs_region_exists");
+        checkTrapUnchecked("cs_region_exists", handle);
         return result != 0;
     }
 
@@ -470,7 +503,7 @@ public final class RegionStreamNative {
         } catch (Throwable t) {
             throw new IOException("cs_region_flush failed", t);
         }
-        checkTrap("cs_region_flush");
+        checkTrap("cs_region_flush", handle, false);
         if (status != OK) {
             throw new IOException("native region flush failed (" + status + ")");
         }
@@ -486,7 +519,7 @@ public final class RegionStreamNative {
         } catch (Throwable t) {
             throw new IOException("cs_region_close failed", t);
         }
-        checkTrap("cs_region_close");
+        checkTrap("cs_region_close", handle, true);
         if (status != OK) {
             throw new IOException("native region close failed (" + status + ")");
         }

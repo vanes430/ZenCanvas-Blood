@@ -188,33 +188,49 @@ public final class RegionStreamSmoke {
         }
 
         // A bucket whose uncompressed size exceeds the 256 MiB read cap must be rejected at flush,
-        // not committed and then rejected on read after the swap journal is truncated.
+        // not committed and then rejected on read after the swap journal is truncated. Put a valid
+        // dirty bucket before the oversized one: preflight must reject before appending anything,
+        // so repeated failed flushes (and close's retry) do not grow the master file.
         Path oversizePath = dir.resolve("r.6.0.b_linear");
         Path oversizeSwap = dir.resolve("r.6.0.b_linear.swp");
+        byte[] validPayload = new byte[64 * 1024];
+        new Random(23).nextBytes(validPayload);
         byte[] fourMiB = new byte[4 * 1024 * 1024];
         byte[] oversizeRecord = wrapRecord(fourMiB, 2);
         long hOversize = RegionStreamNative.open(oversizePath, dir, false, 2);
         boolean flushRejected = false;
         try {
+            RegionStreamNative.write(hOversize, 0, 0, wrapRecord(validPayload, 2)); // dirty bucket 0
             for (int idx = 0; idx < 64; idx++) {
-                RegionStreamNative.write(hOversize, idx & 31, idx >> 5, oversizeRecord);
+                // index 64..127 -> bucket 1 (z=2..3), so it sorts after the valid dirty bucket 0
+                RegionStreamNative.write(hOversize, idx & 31, 2 + (idx >> 5), oversizeRecord);
             }
-            try {
-                RegionStreamNative.flush(hOversize);
-            } catch (java.io.IOException expected) {
-                flushRejected = true;
-            }
-            if (!flushRejected) {
-                throw new AssertionError("flush accepted an oversized (>256 MiB) bucket");
-            }
-            if (!Files.exists(oversizeSwap) || Files.size(oversizeSwap) == 0L) {
-                throw new AssertionError("oversized flush failure truncated the swap journal");
+            long masterBefore = Files.size(oversizePath);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    RegionStreamNative.flush(hOversize);
+                } catch (java.io.IOException expected) {
+                    flushRejected = true;
+                }
+                if (!flushRejected) {
+                    throw new AssertionError("flush accepted an oversized (>256 MiB) bucket");
+                }
+                if (Files.size(oversizePath) != masterBefore) {
+                    throw new AssertionError("failed flush grew master from " + masterBefore
+                        + " to " + Files.size(oversizePath) + " bytes");
+                }
+                if (!Files.exists(oversizeSwap) || Files.size(oversizeSwap) == 0L) {
+                    throw new AssertionError("oversized flush failure truncated the swap journal");
+                }
             }
         } finally {
             try {
                 RegionStreamNative.close(hOversize);
             } catch (java.io.IOException expected) {
                 // close retries the same flush and preserves the swap journal on failure
+            }
+            if (Files.exists(oversizePath) && Files.size(oversizePath) != 512L) {
+                throw new AssertionError("failed close grew oversized master to " + Files.size(oversizePath));
             }
             Files.deleteIfExists(oversizePath);
             Files.deleteIfExists(oversizeSwap);

@@ -96,6 +96,31 @@ priv fn retire_linear(handle: u64) {
     }
 }
 
+priv fn recover_linear_raw(raw: u64, retire: bool) -> bool {
+    // Only the thread that trapped can replace its TAKEN slot. Replacing it with the poison value
+    // publishes IDLE, so any later close (including a shutdown worker on another thread) can claim
+    // and retire it. A genuinely BUSY or IDLE slot refuses the put and is left untouched.
+    match std.hot.try_box_put<LinearRegion>(raw, move make_poison_linear()) {
+        .None => {
+            if retire { let _ = std.hot.try_box_drop<LinearRegion>(raw) }
+            true
+        },
+        .Some(returned) => { let _ = returned; false },
+    }
+}
+
+/// Called by the C ABI consumer on the same thread immediately after a trap was observed. Moves a
+/// TAKEN slot to poison IDLE (or retires it when `retire != 0`) without touching a live BUSY box.
+@export("cs_region_recover")
+pub fn c_region_recover(handle: u64, retire: i32) -> i32 {
+    if handle == 0u64 { return CS_ERR_INVALID_ARG }
+    let masked: u64 = handle & LINEAR_HANDLE_MASK
+    let do_retire: bool = retire != 0i32
+    if recover_linear_raw(masked, do_retire) { return CS_OK }
+    if handle != masked && recover_linear_raw(handle, do_retire) { return CS_OK }
+    CS_ERR_INVALID_ARG
+}
+
 @export("cs_region_abi_version")
 pub fn c_region_abi_version() -> u32 { CS_REGION_ABI_VERSION }
 

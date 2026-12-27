@@ -441,6 +441,24 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
         }
         return CS_OK
     }
+    // Preflight every dirty bucket before touching the master file: loading from the master and
+    // enforcing the same raw cap as read must reject the whole flush while nothing has been
+    // appended yet, otherwise repeated failed flushes/close would grow the file with dead blobs.
+    let pre: u64 = 0u64
+    while pre < LINEAR_BUCKETS {
+        if r.dirty[pre] != 0u8 {
+            let lrc: i32 = linear_ensure_loaded(mut r, pre.to_u32())
+            if lrc != CS_OK { return lrc }
+            let raw_len: u64 = 64u64 * 8u64
+            let ps: u64 = 0u64
+            while ps < LINEAR_SLOTS_PER_BUCKET {
+                raw_len += r.slot_len[pre * LINEAR_SLOTS_PER_BUCKET + ps].to_u64()
+                ps += 1u64
+            }
+            if raw_len > LINEAR_MAX_RAW_BUCKET { return CS_ERR_TOO_LARGE }
+        }
+        pre += 1u64
+    }
     // One reusable high-window encoder + buffers per flush call (not per open region handle).
     let opts: std.compress.zstd.EncodeOptions = std.compress.zstd.EncodeOptions {
         window_log: 18u64,
@@ -453,17 +471,12 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
-            let lrc: i32 = linear_ensure_loaded(mut r, b.to_u32())
-            if lrc != CS_OK { return lrc }
             let raw_len: u64 = 64u64 * 8u64
             let s: u64 = 0u64
             while s < LINEAR_SLOTS_PER_BUCKET {
                 raw_len += r.slot_len[b * LINEAR_SLOTS_PER_BUCKET + s].to_u64()
                 s += 1u64
             }
-            // Enforce the same cap on write that linear_ensure_loaded enforces on read; otherwise
-            // flush would commit an unreadable bucket and then truncate the only copy in .swp.
-            if raw_len > LINEAR_MAX_RAW_BUCKET { return CS_ERR_TOO_LARGE }
             let erc: i32 = linear_encode_bucket(mut r, b, mut enc, mut comp_buf, mut read_buf)
             if erc != CS_OK { return erc }
             let comp_view: [u8] = comp_buf.view_of()
