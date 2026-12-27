@@ -240,6 +240,22 @@ priv fn linear_ensure_loaded(mut r: LinearRegion, bucket: u32) -> i32 needs { st
     if bi >= LINEAR_BUCKETS { return CS_ERR_INVALID_ARG }
     if r.loaded[bi] != 0u8 { return CS_OK }
 
+    // If every slot in this bucket is already superseded in the swap journal (write or tombstone),
+    // skip reading the master blob so a complete journal can recover even an unreadable master bucket.
+    let all_in_swap: bool = true
+    let sw_s: u64 = 0u64
+    while sw_s < LINEAR_SLOTS_PER_BUCKET {
+        if r.in_swap[bi * LINEAR_SLOTS_PER_BUCKET + sw_s] == 0u8 {
+            all_in_swap = false
+            break
+        }
+        sw_s += 1u64
+    }
+    if all_in_swap {
+        r.loaded[bi] = 1u8
+        return CS_OK
+    }
+
     if r.data.len() > LINEAR_MAX_CACHE_BYTES {
         let any_dirty: bool = false
         let dchk: u64 = 0u64
