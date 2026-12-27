@@ -47,6 +47,8 @@ public final class RegionStreamNative {
     private static final MethodHandle CLOSE;
     private static final MethodHandle FILE_EXISTS;
     private static final MethodHandle OPEN_LINEAR;
+    private static final MethodHandle TRAP_CODE;
+    private static final MethodHandle TRAP_MSG;
 
     private static final Cleaner CLEANER = Cleaner.create();
     private static final int INITIAL_READ_BUF_BYTES = 65536;
@@ -72,6 +74,7 @@ public final class RegionStreamNative {
         boolean ok = false;
         String status = "not loaded";
         MethodHandle get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null, openLinear = null;
+        MethodHandle trapCode = null, trapMsg = null;
         try {
             Path path = resolveLibrary();
             if (path == null) {
@@ -82,9 +85,14 @@ public final class RegionStreamNative {
                 if (abiSymbol.isEmpty()) {
                     status = "library has no region ABI";
                 } else {
+                    trapCode = LINKER.downcallHandle(find(lookup, "blood_last_trap_code"), FunctionDescriptor.of(ValueLayout.JAVA_INT));
+                    trapMsg = LINKER.downcallHandle(find(lookup, "blood_last_trap_msg"), FunctionDescriptor.of(ValueLayout.ADDRESS));
                     MethodHandle abi = LINKER.downcallHandle(abiSymbol.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT));
                     int version = (int) abi.invokeExact();
-                    if (version != ABI_VERSION) {
+                    String abiTrap = trapDescription(trapCode, trapMsg, "cs_region_abi_version");
+                    if (abiTrap != null) {
+                        status = abiTrap;
+                    } else if (version != ABI_VERSION) {
                         status = "ABI mismatch: library=" + version + ", expected=" + ABI_VERSION;
                     } else {
                         // Non-critical: cs_region_get/put perform disk I/O, Zstd decompression, and busy-sleeps;
@@ -154,6 +162,58 @@ public final class RegionStreamNative {
         CLOSE = close;
         FILE_EXISTS = fileExists;
         OPEN_LINEAR = openLinear;
+        TRAP_CODE = trapCode;
+        TRAP_MSG = trapMsg;
+    }
+
+    /**
+     * Reads (and thereby clears semantics of) the thread-local Blood trap record immediately after
+     * a native call. Native cdylib exports return their zero sentinel on a trap, so a zero status
+     * or handle is only trustworthy once this record is zero too.
+     */
+    private static String trapDescription(final MethodHandle trapCode, final MethodHandle trapMsg, final String operation) {
+        int code;
+        try {
+            code = (int) trapCode.invokeExact();
+        } catch (Throwable t) {
+            return operation + ": failed to query native trap state: " + t;
+        }
+        if (code == 0) {
+            return null;
+        }
+        String message = "<unavailable>";
+        try {
+            MemorySegment ptr = (MemorySegment) trapMsg.invokeExact();
+            if (ptr != null && ptr.address() != 0L) {
+                message = ptr.reinterpret(1024L).getString(0L);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (message.isEmpty()) {
+            message = "<no message>";
+        }
+        return operation + " trapped in Blood native code (code=" + code + "): " + message;
+    }
+
+    private static String trapDescription(final String operation) {
+        if (TRAP_CODE == null || TRAP_MSG == null) {
+            return null;
+        }
+        return trapDescription(TRAP_CODE, TRAP_MSG, operation);
+    }
+
+    private static void checkTrap(final String operation) throws IOException {
+        String trap = trapDescription(operation);
+        if (trap != null) {
+            throw new IOException(trap);
+        }
+    }
+
+    private static void checkTrapUnchecked(final String operation) {
+        String trap = trapDescription(operation);
+        if (trap != null) {
+            throw new IllegalStateException(trap);
+        }
     }
 
     private RegionStreamNative() {
@@ -173,8 +233,13 @@ public final class RegionStreamNative {
         }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment p = arena.allocateFrom(path.toAbsolutePath().toString());
-            return ((int) FILE_EXISTS.invokeExact(p)) != 0;
+            int result = (int) FILE_EXISTS.invokeExact(p);
+            checkTrapUnchecked("cs_region_file_exists");
+            return result != 0;
         } catch (Throwable t) {
+            if (t instanceof IllegalStateException ise) {
+                throw ise;
+            }
             throw new IllegalStateException("cs_region_file_exists failed", t);
         }
     }
@@ -188,6 +253,7 @@ public final class RegionStreamNative {
             MemorySegment p = arena.allocateFrom(path.toAbsolutePath().toString());
             MemorySegment f = arena.allocateFrom(folder.toAbsolutePath().toString());
             long handle = (long) OPEN_LINEAR.invokeExact(p, f, sync ? 1 : 0, versionId);
+            checkTrap("cs_region_open_linear");
             if (handle == 0L) {
                 throw new IOException("native region open failed for " + path);
             }
@@ -256,8 +322,12 @@ public final class RegionStreamNative {
         } catch (Throwable t) {
             throw new IOException("cs_region_get failed", t);
         }
-        if (status == ERR_NOT_FOUND || status == ERR_CORRUPT) {
+        checkTrap("cs_region_get");
+        if (status == ERR_NOT_FOUND) {
             return null;
+        }
+        if (status == ERR_CORRUPT) {
+            throw new IOException("native region read failed: corrupt bucket or record (chunk " + chunkX + "," + chunkZ + ")");
         }
         if (status == OK) {
             long got = s.length.get(ValueLayout.JAVA_LONG, 0L);
@@ -294,8 +364,12 @@ public final class RegionStreamNative {
                 } catch (Throwable t) {
                     throw new IOException("cs_region_get failed", t);
                 }
-                if (status == ERR_NOT_FOUND || status == ERR_CORRUPT) {
+                checkTrap("cs_region_get");
+                if (status == ERR_NOT_FOUND) {
                     return null;
+                }
+                if (status == ERR_CORRUPT) {
+                    throw new IOException("native region read failed: corrupt bucket or record (chunk " + chunkX + "," + chunkZ + ")");
                 }
                 if (status != OK) {
                     throw new IOException("native region read failed (" + status + ")");
@@ -336,6 +410,7 @@ public final class RegionStreamNative {
             } catch (Throwable t) {
                 throw new IOException("cs_region_put failed", t);
             }
+            checkTrap("cs_region_put");
         } else {
             try (Arena tmp = Arena.ofConfined()) {
                 MemorySegment seg = tmp.allocate(length);
@@ -345,6 +420,7 @@ public final class RegionStreamNative {
                 } catch (Throwable t) {
                     throw new IOException("cs_region_put failed", t);
                 }
+                checkTrap("cs_region_put");
             }
         }
         if (status != OK) {
@@ -353,46 +429,50 @@ public final class RegionStreamNative {
     }
 
     public static void clear(final long handle, final int chunkX, final int chunkZ) throws IOException {
+        int status;
         try {
-            int status = (int) CLEAR.invokeExact(handle, chunkX, chunkZ);
-            if (status != OK) {
-                throw new IOException("native region clear failed (" + status + ")");
-            }
+            status = (int) CLEAR.invokeExact(handle, chunkX, chunkZ);
         } catch (Throwable t) {
-            if (t instanceof IOException io) {
-                throw io;
-            }
             throw new IOException("cs_region_clear failed", t);
+        }
+        checkTrap("cs_region_clear");
+        if (status != OK) {
+            throw new IOException("native region clear failed (" + status + ")");
         }
     }
 
     public static boolean hasChunk(final long handle, final int chunkX, final int chunkZ) {
+        int result;
         try {
-            return ((int) HAS.invokeExact(handle, chunkX, chunkZ)) != 0;
+            result = (int) HAS.invokeExact(handle, chunkX, chunkZ);
         } catch (Throwable t) {
             throw new IllegalStateException("cs_region_has failed", t);
         }
+        checkTrapUnchecked("cs_region_has");
+        return result != 0;
     }
 
     public static boolean chunkExists(final long handle, final int chunkX, final int chunkZ) {
+        int result;
         try {
-            return ((int) EXISTS.invokeExact(handle, chunkX, chunkZ)) != 0;
+            result = (int) EXISTS.invokeExact(handle, chunkX, chunkZ);
         } catch (Throwable t) {
             throw new IllegalStateException("cs_region_exists failed", t);
         }
+        checkTrapUnchecked("cs_region_exists");
+        return result != 0;
     }
 
     public static void flush(final long handle) throws IOException {
+        int status;
         try {
-            int status = (int) FLUSH.invokeExact(handle);
-            if (status != OK) {
-                throw new IOException("native region flush failed (" + status + ")");
-            }
+            status = (int) FLUSH.invokeExact(handle);
         } catch (Throwable t) {
-            if (t instanceof IOException io) {
-                throw io;
-            }
             throw new IOException("cs_region_flush failed", t);
+        }
+        checkTrap("cs_region_flush");
+        if (status != OK) {
+            throw new IOException("native region flush failed (" + status + ")");
         }
     }
 
@@ -400,16 +480,15 @@ public final class RegionStreamNative {
         if (handle == 0L) {
             return;
         }
+        int status;
         try {
-            int status = (int) CLOSE.invokeExact(handle);
-            if (status != OK) {
-                throw new IOException("native region close failed (" + status + ")");
-            }
+            status = (int) CLOSE.invokeExact(handle);
         } catch (Throwable t) {
-            if (t instanceof IOException io) {
-                throw io;
-            }
             throw new IOException("cs_region_close failed", t);
+        }
+        checkTrap("cs_region_close");
+        if (status != OK) {
+            throw new IOException("native region close failed (" + status + ")");
         }
     }
 

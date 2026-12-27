@@ -151,6 +151,74 @@ public final class RegionStreamSmoke {
         } finally {
             RegionStreamNative.close(hVerifyFull);
         }
+
+        // Corrupt bucket data must surface as an error, never as "chunk missing" (which would let
+        // Java silently regenerate and overwrite the chunk).
+        Path corruptReadPath = dir.resolve("r.5.0.b_linear");
+        byte[] corruptPayload = new byte[1024];
+        new Random(17).nextBytes(corruptPayload);
+        long hCorruptRead = RegionStreamNative.open(corruptReadPath, dir, false, 2);
+        try {
+            RegionStreamNative.write(hCorruptRead, 0, 0, wrapRecord(corruptPayload, 2));
+            RegionStreamNative.flush(hCorruptRead);
+        } finally {
+            RegionStreamNative.close(hCorruptRead);
+        }
+        byte[] corruptReadBytes = Files.readAllBytes(corruptReadPath);
+        for (int off = 512; off < corruptReadBytes.length; off++) {
+            corruptReadBytes[off] = (byte) 0xFF;
+        }
+        Files.write(corruptReadPath, corruptReadBytes);
+        long hCorruptRead2 = RegionStreamNative.open(corruptReadPath, dir, false, 2);
+        try {
+            boolean threw = false;
+            try {
+                RegionStreamNative.ChunkData got = RegionStreamNative.read(hCorruptRead2, 0, 0);
+                if (got != null) {
+                    throw new AssertionError("corrupt bucket unexpectedly returned data");
+                }
+            } catch (java.io.IOException expected) {
+                threw = true;
+            }
+            if (!threw) {
+                throw new AssertionError("corrupt bucket was silently treated as a missing chunk");
+            }
+        } finally {
+            RegionStreamNative.close(hCorruptRead2);
+        }
+
+        // A bucket whose uncompressed size exceeds the 256 MiB read cap must be rejected at flush,
+        // not committed and then rejected on read after the swap journal is truncated.
+        Path oversizePath = dir.resolve("r.6.0.b_linear");
+        Path oversizeSwap = dir.resolve("r.6.0.b_linear.swp");
+        byte[] fourMiB = new byte[4 * 1024 * 1024];
+        byte[] oversizeRecord = wrapRecord(fourMiB, 2);
+        long hOversize = RegionStreamNative.open(oversizePath, dir, false, 2);
+        boolean flushRejected = false;
+        try {
+            for (int idx = 0; idx < 64; idx++) {
+                RegionStreamNative.write(hOversize, idx & 31, idx >> 5, oversizeRecord);
+            }
+            try {
+                RegionStreamNative.flush(hOversize);
+            } catch (java.io.IOException expected) {
+                flushRejected = true;
+            }
+            if (!flushRejected) {
+                throw new AssertionError("flush accepted an oversized (>256 MiB) bucket");
+            }
+            if (!Files.exists(oversizeSwap) || Files.size(oversizeSwap) == 0L) {
+                throw new AssertionError("oversized flush failure truncated the swap journal");
+            }
+        } finally {
+            try {
+                RegionStreamNative.close(hOversize);
+            } catch (java.io.IOException expected) {
+                // close retries the same flush and preserves the swap journal on failure
+            }
+            Files.deleteIfExists(oversizePath);
+            Files.deleteIfExists(oversizeSwap);
+        }
         System.out.println("RegionStreamSmoke OK (b_linear=" + Files.size(path) + " bytes)");
     }
 

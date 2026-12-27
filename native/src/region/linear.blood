@@ -20,7 +20,9 @@ priv const LINEAR_HEADER_BYTES: u64 = 512u64
 priv const LINEAR_BUCKETS: u64 = 16u64
 priv const LINEAR_SLOTS_PER_BUCKET: u64 = 64u64
 priv const LINEAR_SLOT_COUNT: u64 = 1024u64
-/// Sanity cap for a decompressed bucket (prevents corrupt headers from forcing huge reads).
+/// Maximum uncompressed bucket size, enforced on both write and read. Flush refuses to commit a
+/// larger bucket (keeping the swap journal intact) so a region can never contain a bucket that
+/// reads would reject as corrupt.
 priv const LINEAR_MAX_RAW_BUCKET: u64 = 268_435_456u64
 /// Soft cap for the uncompressed in-memory read cache per open region when no buckets are dirty.
 priv const LINEAR_MAX_CACHE_BYTES: u64 = 16_777_216u64
@@ -48,6 +50,9 @@ priv struct LinearRegion {
     swap_fd: i32,
     swap_path: str,
     swap_size: u64,
+    /// Set only when a trapped call's lease is recovered; the original state was abandoned, so
+    /// every later operation fails cleanly until close retires the handle.
+    poisoned: bool,
 }
 
 priv fn linear_le32(buf: [u8], at: u64) -> u32 {
@@ -164,6 +169,7 @@ priv fn open_linear(
         swap_fd,
         swap_path,
         swap_size: 0u64,
+        poisoned: false,
     }
     let state = state
     if !linear_replay_swap(mut state) {
@@ -455,6 +461,9 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
                 raw_len += r.slot_len[b * LINEAR_SLOTS_PER_BUCKET + s].to_u64()
                 s += 1u64
             }
+            // Enforce the same cap on write that linear_ensure_loaded enforces on read; otherwise
+            // flush would commit an unreadable bucket and then truncate the only copy in .swp.
+            if raw_len > LINEAR_MAX_RAW_BUCKET { return CS_ERR_TOO_LARGE }
             let erc: i32 = linear_encode_bucket(mut r, b, mut enc, mut comp_buf, mut read_buf)
             if erc != CS_OK { return erc }
             let comp_view: [u8] = comp_buf.view_of()
