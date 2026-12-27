@@ -22,6 +22,8 @@ priv const LINEAR_SLOTS_PER_BUCKET: u64 = 64u64
 priv const LINEAR_SLOT_COUNT: u64 = 1024u64
 /// Sanity cap for a decompressed bucket (prevents corrupt headers from forcing huge reads).
 priv const LINEAR_MAX_RAW_BUCKET: u64 = 268_435_456u64
+/// Soft cap for the uncompressed in-memory read cache per open region when no buckets are dirty.
+priv const LINEAR_MAX_CACHE_BYTES: u64 = 16_777_216u64
 priv const LINEAR_SWAP_MAGIC: u32 = 0x31505753u32
 priv const LINEAR_SWAP_HDR: u64 = 16u64
 
@@ -212,11 +214,43 @@ priv fn linear_replay_swap(mut r: LinearRegion) -> bool needs { std.os.Libc } {
     true
 }
 
+/// Releases the in-memory uncompressed bucket pool when no buckets are dirty.
+priv fn linear_clear_clean_cache(mut r: LinearRegion) {
+    let cb: u64 = 0u64
+    while cb < LINEAR_BUCKETS {
+        r.loaded[cb] = 0u8
+        let s: u64 = 0u64
+        while s < LINEAR_SLOTS_PER_BUCKET {
+            let idx: u64 = cb * LINEAR_SLOTS_PER_BUCKET + s
+            if r.in_swap[idx] == 0u8 {
+                r.slot_off[idx] = 0u64
+                r.slot_len[idx] = 0u32
+                r.slot_ver[idx] = 0u8
+            }
+            s += 1u64
+        }
+        cb += 1u64
+    }
+    r.data = std.bytes.Bytes.new()
+}
+
 /// Loads a bucket from disk on first access. Returns CS_OK on success or an error status.
 priv fn linear_ensure_loaded(mut r: LinearRegion, bucket: u32) -> i32 needs { std.os.Libc, RegionSys } {
     let bi: u64 = bucket.to_u64()
     if bi >= LINEAR_BUCKETS { return CS_ERR_INVALID_ARG }
     if r.loaded[bi] != 0u8 { return CS_OK }
+
+    if r.data.len() > LINEAR_MAX_CACHE_BYTES {
+        let any_dirty: bool = false
+        let dchk: u64 = 0u64
+        while dchk < LINEAR_BUCKETS {
+            if r.dirty[dchk] != 0u8 { any_dirty = true }
+            dchk += 1u64
+        }
+        if !any_dirty {
+            linear_clear_clean_cache(mut r)
+        }
+    }
 
     let comp_len: u64 = r.comp_lens[bi].to_u64()
     let raw_len: u64 = r.raw_lens[bi].to_u64()
@@ -373,6 +407,18 @@ priv fn linear_encode_bucket(mut r: LinearRegion, bucket: u64, mut enc: std.comp
 
 /// Flushes every dirty bucket (append streamed Zstd blob, then rewrite its header entry) and fsyncs.
 priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.os.Libc, RegionSys } {
+    let any_dirty: bool = false
+    let dchk: u64 = 0u64
+    while dchk < LINEAR_BUCKETS {
+        if r.dirty[dchk] != 0u8 { any_dirty = true }
+        dchk += 1u64
+    }
+    if !any_dirty {
+        if r.data.len() > 0u64 {
+            linear_clear_clean_cache(mut r)
+        }
+        return CS_OK
+    }
     // One reusable high-window encoder + buffers per flush call (not per open region handle).
     let opts: std.compress.zstd.EncodeOptions = std.compress.zstd.EncodeOptions {
         window_log: 18u64,
@@ -382,13 +428,6 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
     let enc: std.compress.zstd.Encoder = std.compress.zstd.Encoder.with_options(opts)
     let comp_buf: Vec<u8> = Vec.with_capacity_u8(4096u64)
     let read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let any_dirty: bool = false
-    let dchk: u64 = 0u64
-    while dchk < LINEAR_BUCKETS {
-        if r.dirty[dchk] != 0u8 { any_dirty = true }
-        dchk += 1u64
-    }
-    if !any_dirty { return CS_OK }
     let b: u64 = 0u64
     while b < LINEAR_BUCKETS {
         if r.dirty[b] != 0u8 {
@@ -436,6 +475,11 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
         std.os.Errno { .. } => false,
     }
     if !hdr_ok || !fsync_fd(r.fd) { return CS_ERR_IO }
+    if r.swap_fd >= 0i32 && r.swap_size > 0u64 {
+        if ftruncate_fd(r.swap_fd, 0u64) {
+            r.swap_size = 0u64
+        }
+    }
     let cb: u64 = 0u64
     while cb < LINEAR_BUCKETS {
         r.dirty[cb] = 0u8
@@ -446,6 +490,7 @@ priv fn linear_flush_locked(mut r: LinearRegion) -> i32 needs { std.Unsafe, std.
             r.in_swap[idx] = 0u8
             r.slot_off[idx] = 0u64
             r.slot_len[idx] = 0u32
+            r.slot_ver[idx] = 0u8
             s += 1u64
         }
         cb += 1u64

@@ -11,6 +11,7 @@ priv shareable extern service RegionSys {
     priv fn pread_raw(fd: i32, dst: std.ffi.MutPtr<u8>, count: std.ffi.CSize, offset: i64) -> i64 fails { std.os.Errno } = "pread";
     priv fn pwrite_raw(fd: i32, src: std.ffi.Ptr<u8>, count: std.ffi.CSize, offset: i64) -> i64 fails { std.os.Errno } = "pwrite";
     priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    priv fn ftruncate(fd: i32, length: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     priv fn mkstemp(@ptr mut template: [u8]) -> i32 fails { std.os.Errno } = "mkstemp";
     priv fn time(t: Option<std.ffi.MutPtr<i64>>) -> i64 = "time";
     /// Bulk-copies `src` to `dst` (C `memcpy(dst, src_ptr, src_len)`).
@@ -79,6 +80,25 @@ priv fn fsync_fd(fd: i32) -> bool needs { std.os.Libc } {
     loop {
         let attempt: std.os.Attempt<i32> = try {
             std.os.Attempt.Done { value: std.os.Libc.fsync(fd)? }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        let settled: Option<i32> = try {
+            std.os.settle(attempt)?
+        } catch {
+            std.os.Errno { .. } => return false,
+        }
+        match settled {
+            .Some(_) => return true,
+            .None => continue,
+        }
+    }
+}
+
+priv fn ftruncate_fd(fd: i32, length: u64) -> bool needs { RegionSys } {
+    loop {
+        let attempt: std.os.Attempt<i32> = try {
+            std.os.Attempt.Done { value: RegionSys.ftruncate(fd, length.to_i64())? }
         } catch {
             std.os.Errno { code } => std.os.interrupted(code),
         }
