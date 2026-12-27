@@ -279,6 +279,19 @@ priv fn linear_ensure_loaded(mut r: LinearRegion, bucket: u32) -> i32 needs { st
     }
     if pos != raw_len { return CS_ERR_CORRUPT }
 
+    // Pre-reserve exact pool capacity for non-swap slots to avoid repeated reallocs in the loop.
+    let add_bytes: u64 = 0u64
+    let rs: u64 = 0u64
+    while rs < LINEAR_SLOTS_PER_BUCKET {
+        if r.in_swap[bi * LINEAR_SLOTS_PER_BUCKET + rs] == 0u8 {
+            add_bytes += slens[rs].to_u64()
+        }
+        rs += 1u64
+    }
+    if add_bytes > 0u64 {
+        r.data.reserve(add_bytes)
+    }
+
     // Second pass publishes the validated slots into the in-memory pool.
     let slot: u64 = 0u64
     while slot < LINEAR_SLOTS_PER_BUCKET {
@@ -633,6 +646,11 @@ priv fn has_linear_locked(mut r: LinearRegion, x: i32, z: i32) -> bool needs { s
     let idx32: u32 = region_index(x, z)
     let idx: u64 = idx32.to_u64()
     let bucket: u32 = idx32 >> 6u32
+    let bi: u64 = bucket.to_u64()
+    let sw: u8 = r.in_swap[idx]
+    if sw == 1u8 { return true }
+    if sw == 2u8 { return false }
+    if r.loaded[bi] == 0u8 && r.comp_lens[bi] == 0u32 { return false }
     let rc: i32 = linear_ensure_loaded(mut r, bucket)
     if rc != CS_OK { return false }
     r.slot_len[idx] != 0u32

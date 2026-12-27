@@ -57,7 +57,8 @@ public final class RegionStreamNative {
         final MemorySegment length = MemorySegment.ofArray(new long[1]);
         final MemorySegment version = MemorySegment.ofArray(new byte[1]);
         final MemorySegment external = MemorySegment.ofArray(new int[1]);
-        final MemorySegment empty = MemorySegment.NULL;
+        final byte[] readBuf = new byte[65536];
+        final MemorySegment readSeg = MemorySegment.ofArray(readBuf);
     }
 
     static {
@@ -226,19 +227,30 @@ public final class RegionStreamNative {
 
     public static ChunkData read(final long handle, final int chunkX, final int chunkZ) throws IOException {
         Scratch s = SCRATCH.get();
-        // Probe the payload size first, then let native fill an exact-sized heap array directly:
-        // avoids the shared 128 KiB scratch copy for every chunk.
+        // Single-call fast path into a reusable 64 KiB heap buffer (avoids a second FFI downcall
+        // and hot-box lease claim/restore for typical chunks). Falls back to exact-size allocation
+        // when the payload exceeds the scratch buffer.
         s.length.set(ValueLayout.JAVA_LONG, 0L, 0L);
         int status;
         try {
-            status = (int) GET.invokeExact(handle, chunkX, chunkZ, s.empty, 0L, s.length, s.version, s.external);
+            status = (int) GET.invokeExact(handle, chunkX, chunkZ, s.readSeg, (long) s.readBuf.length, s.length, s.version, s.external);
         } catch (Throwable t) {
             throw new IOException("cs_region_get failed", t);
         }
         if (status == ERR_NOT_FOUND || status == ERR_CORRUPT) {
             return null;
         }
-        if (status != ERR_TOO_LARGE && status != OK) {
+        if (status == OK) {
+            long got = s.length.get(ValueLayout.JAVA_LONG, 0L);
+            if (got < 0 || got > s.readBuf.length) {
+                throw new IOException("native region read returned invalid size " + got);
+            }
+            byte[] payload = got == 0L ? new byte[0] : java.util.Arrays.copyOf(s.readBuf, (int) got);
+            int version = s.version.get(ValueLayout.JAVA_BYTE, 0L) & 0xFF;
+            boolean external = s.external.get(ValueLayout.JAVA_INT, 0L) != 0;
+            return new ChunkData(payload, version, external);
+        }
+        if (status != ERR_TOO_LARGE) {
             throw new IOException("native region read failed (" + status + ")");
         }
         long actual = s.length.get(ValueLayout.JAVA_LONG, 0L);

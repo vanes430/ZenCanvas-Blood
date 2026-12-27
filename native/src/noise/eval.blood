@@ -354,11 +354,11 @@ pub fn improved_batch(bank_handle: u64, id: u32,
     if x == 0u64 || y == 0u64 || z == 0u64 || y_scale == 0u64 || y_fudge == 0u64 || out == 0u64 {
         return CS_ERR_INVALID_ARG
     }
-    let imp = elem<Improved>(bank.improved, id.to_u64())
+    let imp_addr: u64 = bank.improved + id.to_u64() * 280u64
     for i in 0..n {
-        let v = improved_noise(imp,
-                               elem<f64>(x, i), elem<f64>(y, i), elem<f64>(z, i),
-                               elem<f64>(y_scale, i), elem<f64>(y_fudge, i))
+        let v = improved_noise_addr(imp_addr,
+                                    elem<f64>(x, i), elem<f64>(y, i), elem<f64>(z, i),
+                                    elem<f64>(y_scale, i), elem<f64>(y_fudge, i))
         set_elem<f64>(out, i, v)
     }
     CS_OK

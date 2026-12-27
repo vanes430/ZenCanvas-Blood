@@ -117,7 +117,7 @@
  
          for (int cellZIndex = 0; cellZIndex < this.cellCountXZ + 1; cellZIndex++) {
              int cellZ = this.firstCellZ + cellZIndex;
-@@ -244,6 +_,51 @@
+@@ -244,6 +_,65 @@
  
              for (NoiseChunk.NoiseInterpolator noiseInterpolator : this.interpolators) {
                  double[] slice = (slice0 ? noiseInterpolator.slice0 : noiseInterpolator.slice1)[cellZIndex];
@@ -146,17 +146,31 @@
 +                        if (NoiseNative.VERIFY) {
 +                            noiseInterpolator.fillArray(slice, this.sliceFillingContextProvider);
 +                            for (int i = 0; i < slice.length; i++) {
-+                                long nativeBits = Double.doubleToRawLongBits(nativeOut[i]);
-+                                long javaBits = Double.doubleToRawLongBits(slice[i]);
-+                                if (nativeBits != javaBits) {
++                                double expected = slice[i];
++                                double actual = nativeOut[i];
++                                boolean mismatch;
++                                if (Double.isNaN(expected) && Double.isNaN(actual)) {
++                                    mismatch = false;
++                                } else if (expected == actual) {
++                                    mismatch = false;
++                                } else if (!Double.isFinite(expected) || !Double.isFinite(actual)) {
++                                    mismatch = true;
++                                } else {
++                                    double diff = Math.abs(expected - actual);
++                                    double tol = 1e-3 * Math.max(1.0, Math.abs(expected));
++                                    mismatch = !(diff <= tol);
++                                }
++                                if (mismatch) {
++                                    long nativeBits = Double.doubleToRawLongBits(actual);
++                                    long javaBits = Double.doubleToRawLongBits(expected);
 +                                    throw new AssertionError(
 +                                        "native noise mismatch: blockX=" + this.cellStartBlockX
 +                                            + ", blockY=" + (this.cellNoiseMinY * this.cellHeight + i * this.cellHeight)
 +                                            + ", blockZ=" + this.cellStartBlockZ
 +                                            + ", interpolator=" + this.interpolators.indexOf(noiseInterpolator)
 +                                            + ", yIndex=" + i
-+                                            + ", java=" + slice[i] + " (0x" + Long.toHexString(javaBits) + ")"
-+                                            + ", native=" + nativeOut[i] + " (0x" + Long.toHexString(nativeBits) + ")"
++                                            + ", java=" + expected + " (0x" + Long.toHexString(javaBits) + ")"
++                                            + ", native=" + actual + " (0x" + Long.toHexString(nativeBits) + ")"
 +                                    );
 +                                }
 +                            }

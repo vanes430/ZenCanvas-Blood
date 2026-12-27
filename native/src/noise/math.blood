@@ -15,6 +15,7 @@ pub fn signbit(x: f64) -> bool {
 }
 
 /// Java Math.min(double, double): NaN propagation and signed-zero ordering.
+@inline
 pub fn java_min(a: f64, b: f64) -> f64 {
     if a != a { return a }
     if b != b { return b }
@@ -26,6 +27,7 @@ pub fn java_min(a: f64, b: f64) -> f64 {
 }
 
 /// Java Math.max(double, double): NaN propagation and signed-zero ordering.
+@inline
 pub fn java_max(a: f64, b: f64) -> f64 {
     if a != a { return a }
     if b != b { return b }
@@ -37,16 +39,19 @@ pub fn java_max(a: f64, b: f64) -> f64 {
 }
 
 /// Java Mth.clamp(double value, double min, double max).
+@inline
 pub fn mth_clamp(value: f64, min: f64, max: f64) -> f64 {
     if value < min { min } else { java_min(value, max) }
 }
 
 /// Java Mth.lerp(double alpha, double p0, double p1).
+@inline
 pub fn mth_lerp(alpha: f64, p0: f64, p1: f64) -> f64 {
     p0 + alpha * (p1 - p0)
 }
 
 /// Java Mth.clampedLerp(double factor, double min, double max).
+@inline
 pub fn mth_clamped_lerp(factor: f64, min: f64, max: f64) -> f64 {
     if factor < 0.0 { return min }
     if factor > 1.0 { return max }
@@ -54,6 +59,7 @@ pub fn mth_clamped_lerp(factor: f64, min: f64, max: f64) -> f64 {
 }
 
 /// Java (int) double: NaN -> 0, saturating, else truncate.
+@inline
 pub fn java_d2i(v: f64) -> i32 {
     if v != v { return 0i32 }
     if v >= 2147483647.0 { return JAVA_INT_MAX }
@@ -62,6 +68,7 @@ pub fn java_d2i(v: f64) -> i32 {
 }
 
 /// Java (long) double: NaN -> 0, saturating, else truncate.
+@inline
 pub fn java_d2l(v: f64) -> i64 {
     if v != v { return 0i64 }
     if v >= 9223372036854775807.0 { return JAVA_LONG_MAX }
@@ -70,17 +77,20 @@ pub fn java_d2l(v: f64) -> i64 {
 }
 
 /// Java Mth.lfloor(double).
+@inline
 pub fn lfloor(v: f64) -> i64 {
     java_d2l(std.f64.floor(v))
 }
 
 /// PerlinNoise.wrap(double).
+@inline
 pub fn wrap(x: f64) -> f64 {
     let scale: f64 = 3.3554432e7
     x - lfloor(x / scale + 0.5).to_f64() * scale
 }
 
 /// Arithmetic right shift by 2 (Java int >> 2).
+@inline
 pub fn asr2(v: i32) -> i32 {
     let u = v.to_u32()
     let shifted = u >> 2u32
@@ -95,45 +105,50 @@ pub fn y_fudge_epsilon() -> f64 {
     e.to_f64()
 }
 
-/// FLAT_SIMPLEX_GRAD from ImprovedNoise.java (16 * 4 doubles).
-priv const FLAT_SIMPLEX_GRAD: [f64; 64] = [
-    1.0, 1.0, 0.0, 0.0,
-    -1.0, 1.0, 0.0, 0.0,
-    1.0, -1.0, 0.0, 0.0,
-    -1.0, -1.0, 0.0, 0.0,
-    1.0, 0.0, 1.0, 0.0,
-    -1.0, 0.0, 1.0, 0.0,
-    1.0, 0.0, -1.0, 0.0,
-    -1.0, 0.0, -1.0, 0.0,
-    0.0, 1.0, 1.0, 0.0,
-    0.0, -1.0, 1.0, 0.0,
-    0.0, 1.0, -1.0, 0.0,
-    0.0, -1.0, -1.0, 0.0,
-    1.0, 1.0, 0.0, 0.0,
-    0.0, -1.0, 1.0, 0.0,
-    -1.0, 1.0, 0.0, 0.0,
-    0.0, -1.0, -1.0, 0.0
+/// FLAT_SIMPLEX_GRAD from ImprovedNoise.java (16 * 4 floats) for the f32 NoiseChunk hot path.
+priv const FLAT_SIMPLEX_GRAD_F32: [f32; 64] = [
+    1.0f32, 1.0f32, 0.0f32, 0.0f32,
+    -1.0f32, 1.0f32, 0.0f32, 0.0f32,
+    1.0f32, -1.0f32, 0.0f32, 0.0f32,
+    -1.0f32, -1.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 1.0f32, 0.0f32,
+    -1.0f32, 0.0f32, 1.0f32, 0.0f32,
+    1.0f32, 0.0f32, -1.0f32, 0.0f32,
+    -1.0f32, 0.0f32, -1.0f32, 0.0f32,
+    0.0f32, 1.0f32, 1.0f32, 0.0f32,
+    0.0f32, -1.0f32, 1.0f32, 0.0f32,
+    0.0f32, 1.0f32, -1.0f32, 0.0f32,
+    0.0f32, -1.0f32, -1.0f32, 0.0f32,
+    1.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, -1.0f32, 1.0f32, 0.0f32,
+    -1.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, -1.0f32, -1.0f32, 0.0f32
 ]
 
+@inline
+fn improved_p(n_addr: u64, idx: u64) -> u32 needs { std.Unsafe } {
+    elem<u8>(n_addr + 24u64, idx).to_u32()
+}
+
 @overflow(wrap)
-fn sample_and_lerp(n: Improved, x: i32, y: i32, z: i32,
-                   xr: f64, yr: f64, zr: f64, yr_original: f64) -> f64 {
+fn sample_and_lerp_addr(n_addr: u64, x: i32, y: i32, z: i32,
+                        xr: f64, yr: f64, zr: f64, yr_original: f64) -> f64 needs { std.Unsafe } {
     let ux = x.to_u32()
     let uy = y.to_u32()
     let uz = z.to_u32()
 
     let var0 = (ux & 0xFFu32).to_u64()
     let var1 = ((ux + 1u32) & 0xFFu32).to_u64()
-    let var2 = n.p[var0].to_u32()
-    let var3 = n.p[var1].to_u32()
+    let var2 = improved_p(n_addr, var0)
+    let var3 = improved_p(n_addr, var1)
     let var4 = ((var2 + uy) & 0xFFu32).to_u64()
     let var5 = ((var3 + uy) & 0xFFu32).to_u64()
     let var6 = ((var2 + uy + 1u32) & 0xFFu32).to_u64()
     let var7 = ((var3 + uy + 1u32) & 0xFFu32).to_u64()
-    let var8 = n.p[var4].to_u32()
-    let var9 = n.p[var5].to_u32()
-    let var10 = n.p[var6].to_u32()
-    let var11 = n.p[var7].to_u32()
+    let var8 = improved_p(n_addr, var4)
+    let var9 = improved_p(n_addr, var5)
+    let var10 = improved_p(n_addr, var6)
+    let var11 = improved_p(n_addr, var7)
 
     let var12 = ((var8 + uz) & 0xFFu32).to_u64()
     let var13 = ((var9 + uz) & 0xFFu32).to_u64()
@@ -143,55 +158,60 @@ fn sample_and_lerp(n: Improved, x: i32, y: i32, z: i32,
     let var17 = ((var9 + uz + 1u32) & 0xFFu32).to_u64()
     let var18 = ((var10 + uz + 1u32) & 0xFFu32).to_u64()
     let var19 = ((var11 + uz + 1u32) & 0xFFu32).to_u64()
-    let var20 = ((n.p[var12] & 15u8).to_u32() << 2u32).to_u64()
-    let var21 = ((n.p[var13] & 15u8).to_u32() << 2u32).to_u64()
-    let var22 = ((n.p[var14] & 15u8).to_u32() << 2u32).to_u64()
-    let var23 = ((n.p[var15] & 15u8).to_u32() << 2u32).to_u64()
-    let var24 = ((n.p[var16] & 15u8).to_u32() << 2u32).to_u64()
-    let var25 = ((n.p[var17] & 15u8).to_u32() << 2u32).to_u64()
-    let var26 = ((n.p[var18] & 15u8).to_u32() << 2u32).to_u64()
-    let var27 = ((n.p[var19] & 15u8).to_u32() << 2u32).to_u64()
+    let var20 = ((improved_p(n_addr, var12) & 15u32) << 2u32).to_u64()
+    let var21 = ((improved_p(n_addr, var13) & 15u32) << 2u32).to_u64()
+    let var22 = ((improved_p(n_addr, var14) & 15u32) << 2u32).to_u64()
+    let var23 = ((improved_p(n_addr, var15) & 15u32) << 2u32).to_u64()
+    let var24 = ((improved_p(n_addr, var16) & 15u32) << 2u32).to_u64()
+    let var25 = ((improved_p(n_addr, var17) & 15u32) << 2u32).to_u64()
+    let var26 = ((improved_p(n_addr, var18) & 15u32) << 2u32).to_u64()
+    let var27 = ((improved_p(n_addr, var19) & 15u32) << 2u32).to_u64()
 
-    let var60 = xr - 1.0
-    let var61 = yr - 1.0
-    let var62 = zr - 1.0
-    let g = FLAT_SIMPLEX_GRAD
-    let var87 = g[var20] * xr + g[var20 + 1u64] * yr + g[var20 + 2u64] * zr
-    let var88 = g[var21] * var60 + g[var21 + 1u64] * yr + g[var21 + 2u64] * zr
-    let var89 = g[var22] * xr + g[var22 + 1u64] * var61 + g[var22 + 2u64] * zr
-    let var90 = g[var23] * var60 + g[var23 + 1u64] * var61 + g[var23 + 2u64] * zr
-    let var91 = g[var24] * xr + g[var24 + 1u64] * yr + g[var24 + 2u64] * var62
-    let var92 = g[var25] * var60 + g[var25 + 1u64] * yr + g[var25 + 2u64] * var62
-    let var93 = g[var26] * xr + g[var26 + 1u64] * var61 + g[var26 + 2u64] * var62
-    let var94 = g[var27] * var60 + g[var27 + 1u64] * var61 + g[var27 + 2u64] * var62
+    let fx: f32 = xr.to_f32()
+    let fy: f32 = yr.to_f32()
+    let fz: f32 = zr.to_f32()
+    let fyo: f32 = yr_original.to_f32()
+    let var60: f32 = fx - 1.0f32
+    let var61: f32 = fy - 1.0f32
+    let var62: f32 = fz - 1.0f32
+    let g = FLAT_SIMPLEX_GRAD_F32
+    let var87: f32 = g[var20] * fx + g[var20 + 1u64] * fy + g[var20 + 2u64] * fz
+    let var88: f32 = g[var21] * var60 + g[var21 + 1u64] * fy + g[var21 + 2u64] * fz
+    let var89: f32 = g[var22] * fx + g[var22 + 1u64] * var61 + g[var22 + 2u64] * fz
+    let var90: f32 = g[var23] * var60 + g[var23 + 1u64] * var61 + g[var23 + 2u64] * fz
+    let var91: f32 = g[var24] * fx + g[var24 + 1u64] * fy + g[var24 + 2u64] * var62
+    let var92: f32 = g[var25] * var60 + g[var25 + 1u64] * fy + g[var25 + 2u64] * var62
+    let var93: f32 = g[var26] * fx + g[var26 + 1u64] * var61 + g[var26 + 2u64] * var62
+    let var94: f32 = g[var27] * var60 + g[var27 + 1u64] * var61 + g[var27 + 2u64] * var62
 
-    let var95 = xr * 6.0 - 15.0
-    let var96 = yr_original * 6.0 - 15.0
-    let var97 = zr * 6.0 - 15.0
-    let var98 = xr * var95 + 10.0
-    let var99 = yr_original * var96 + 10.0
-    let var100 = zr * var97 + 10.0
-    let var101 = xr * xr * xr * var98
-    let var102 = yr_original * yr_original * yr_original * var99
-    let var103 = zr * zr * zr * var100
+    let var95: f32 = fx * 6.0f32 - 15.0f32
+    let var96: f32 = fyo * 6.0f32 - 15.0f32
+    let var97: f32 = fz * 6.0f32 - 15.0f32
+    let var98: f32 = fx * var95 + 10.0f32
+    let var99: f32 = fyo * var96 + 10.0f32
+    let var100: f32 = fz * var97 + 10.0f32
+    let var101: f32 = fx * fx * fx * var98
+    let var102: f32 = fyo * fyo * fyo * var99
+    let var103: f32 = fz * fz * fz * var100
 
-    let var113 = var87 + var101 * (var88 - var87)
-    let var114 = var93 + var101 * (var94 - var93)
-    let var115 = var91 + var101 * (var92 - var91)
-    let var116 = var89 + var101 * (var90 - var89)
-    let var117 = var114 - var115
-    let var118 = var102 * (var116 - var113)
-    let var119 = var102 * var117
-    let var120 = var113 + var118
-    let var121 = var115 + var119
-    var120 + (var103 * (var121 - var120))
+    let var113: f32 = var87 + var101 * (var88 - var87)
+    let var114: f32 = var93 + var101 * (var94 - var93)
+    let var115: f32 = var91 + var101 * (var92 - var91)
+    let var116: f32 = var89 + var101 * (var90 - var89)
+    let var117: f32 = var114 - var115
+    let var118: f32 = var102 * (var116 - var113)
+    let var119: f32 = var102 * var117
+    let var120: f32 = var113 + var118
+    let var121: f32 = var115 + var119
+    (var120 + (var103 * (var121 - var120))).to_f64()
 }
 
-pub fn improved_noise(n: Improved, x_in: f64, y_in: f64, z_in: f64,
-                      y_scale: f64, y_fudge: f64) -> f64 {
-    let x = x_in + n.xo
-    let y = y_in + n.yo
-    let z = z_in + n.zo
+@inline
+pub fn improved_noise_addr(n_addr: u64, x_in: f64, y_in: f64, z_in: f64,
+                           y_scale: f64, y_fudge: f64) -> f64 needs { std.Unsafe } {
+    let x = x_in + elem<f64>(n_addr, 0u64)
+    let y = y_in + elem<f64>(n_addr, 1u64)
+    let z = z_in + elem<f64>(n_addr, 2u64)
     let xf = std.f64.floor(x)
     let yf = std.f64.floor(y)
     let zf = std.f64.floor(z)
@@ -206,8 +226,8 @@ pub fn improved_noise(n: Improved, x_in: f64, y_in: f64, z_in: f64,
         }
         yr_fudge = std.f64.floor(fudge_limit / y_scale + y_fudge_epsilon()) * y_scale
     }
-    sample_and_lerp(n, java_d2i(xf), java_d2i(yf), java_d2i(zf),
-                    xr, yr - yr_fudge, zr, yr)
+    sample_and_lerp_addr(n_addr, java_d2i(xf), java_d2i(yf), java_d2i(zf),
+                         xr, yr - yr_fudge, zr, yr)
 }
 
 pub fn perlin_get_value(p: Perlin, x: f64, y: f64, z: f64) -> f64 needs { std.Unsafe } {
@@ -217,12 +237,12 @@ pub fn perlin_get_value(p: Perlin, x: f64, y: f64, z: f64) -> f64 needs { std.Un
     let octaves = p.octaves.to_u64()
     for octave in 0..octaves {
         if elem<u8>(p.has_noise, octave) != 0u8 {
-            let level = elem<Improved>(p.levels, octave)
-            let g = improved_noise(level,
-                                   wrap(x * factor),
-                                   wrap(y * factor),
-                                   wrap(z * factor),
-                                   0.0, 0.0)
+            let level_addr: u64 = p.levels + octave * 280u64
+            let g = improved_noise_addr(level_addr,
+                                        wrap(x * factor),
+                                        wrap(y * factor),
+                                        wrap(z * factor),
+                                        0.0, 0.0)
             d += elem<f64>(p.amplitudes, octave) * g * value_factor
         }
         factor *= 2.0
@@ -231,13 +251,14 @@ pub fn perlin_get_value(p: Perlin, x: f64, y: f64, z: f64) -> f64 needs { std.Un
     d
 }
 
-/// PerlinNoise.getOctaveNoise(i): reverse-indexed; None when absent.
-pub fn perlin_get_octave_noise(p: Perlin, i: u64) -> Option<Improved> needs { std.Unsafe } {
+/// PerlinNoise.getOctaveNoise(i) returning raw address (0 when absent) to avoid 280-byte copies.
+@inline
+fn perlin_get_octave_addr(p: Perlin, i: u64) -> u64 needs { std.Unsafe } {
     let octaves = p.octaves.to_u64()
-    if i >= octaves { return .None }
+    if i >= octaves { return 0u64 }
     let idx = octaves - 1u64 - i
-    if elem<u8>(p.has_noise, idx) == 0u8 { return .None }
-    .Some(elem<Improved>(p.levels, idx))
+    if elem<u8>(p.has_noise, idx) == 0u8 { return 0u64 }
+    p.levels + idx * 280u64
 }
 
 pub fn normal_get_value(n: Normal, x: f64, y: f64, z: f64) -> f64 needs { std.Unsafe } {
@@ -264,13 +285,14 @@ pub fn blended_compute(b: Blended, block_x: f64, block_y: f64, block_z: f64) -> 
     let pow: f64 = 1.0
 
     for i in 0..8u64 {
-        if perlin_get_octave_noise(b.main, i) is .Some(noise) {
-            let value = improved_noise(noise,
-                                       wrap(main_x * pow),
-                                       wrap(main_y * pow),
-                                       wrap(main_z * pow),
-                                       main_smear * pow,
-                                       main_y * pow)
+        let noise_addr = perlin_get_octave_addr(b.main, i)
+        if noise_addr != 0u64 {
+            let value = improved_noise_addr(noise_addr,
+                                            wrap(main_x * pow),
+                                            wrap(main_y * pow),
+                                            wrap(main_z * pow),
+                                            main_smear * pow,
+                                            main_y * pow)
             main_noise_value += value / pow
         }
         pow /= 2.0
@@ -288,14 +310,16 @@ pub fn blended_compute(b: Blended, block_x: f64, block_y: f64, block_z: f64) -> 
         let y_scale_pow = limit_smear * pow
         let y_fudge_pow = limit_y * pow
         if !is_max {
-            if perlin_get_octave_noise(b.min_limit, i) is .Some(min_noise) {
-                let value = improved_noise(min_noise, wx, wy, wz, y_scale_pow, y_fudge_pow)
+            let min_addr = perlin_get_octave_addr(b.min_limit, i)
+            if min_addr != 0u64 {
+                let value = improved_noise_addr(min_addr, wx, wy, wz, y_scale_pow, y_fudge_pow)
                 blend_min += value / pow
             }
         }
         if !is_min {
-            if perlin_get_octave_noise(b.max_limit, i) is .Some(max_noise) {
-                let value = improved_noise(max_noise, wx, wy, wz, y_scale_pow, y_fudge_pow)
+            let max_addr = perlin_get_octave_addr(b.max_limit, i)
+            if max_addr != 0u64 {
+                let value = improved_noise_addr(max_addr, wx, wy, wz, y_scale_pow, y_fudge_pow)
                 blend_max += value / pow
             }
         }

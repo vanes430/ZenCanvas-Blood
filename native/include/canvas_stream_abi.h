@@ -264,6 +264,20 @@ enum cs_wg_rarity_type {
  * CacheOnce and NoiseInterpolator roots are lowering-time concerns (identity / DAG sharing).
  */
 
+/* NBT slab codec ABI (zero native allocation, caller-owned flat slab). */
+#define CS_NBT_ABI_VERSION 1u
+
+CS_EXPORT uint32_t cs_nbt_abi_version(void);
+CS_EXPORT int cs_nbt_decode(const uint8_t *wire, size_t wire_len,
+                            uint32_t flags,
+                            uint8_t *slab, size_t slab_cap,
+                            size_t *slab_len,
+                            uint32_t *root_type,
+                            uint32_t *tag_count);
+CS_EXPORT int cs_nbt_encode(const uint8_t *slab, size_t slab_len,
+                            uint8_t *wire, size_t wire_cap,
+                            size_t *wire_len);
+
 #ifdef __cplusplus
 }
 #endif
