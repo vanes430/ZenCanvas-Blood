@@ -15,9 +15,11 @@ ZenCanvas-Blood's native layer is written in **Blood** and built as one cdylib,
 - Java is format-blind: `RegionFile` exchanges raw NBT streams and `RegionFileStorage` uses
   `.b_linear` unconditionally. There is no Anvil engine, no zlib codec, and no format flag in the
   native library.
-- ABI: `cs_region_abi_version`, `cs_region_open_linear`, `cs_region_close`, `cs_region_get`,
-  `cs_region_put`, `cs_region_clear`, `cs_region_has`, `cs_region_exists`, `cs_region_flush`,
-  `cs_region_file_exists`.
+- ABI (region v2): `cs_region_abi_version`, `cs_region_open_linear`, `cs_region_close`,
+  `cs_region_get`, `cs_region_put`, `cs_region_clear`, `cs_region_has`, `cs_region_exists`,
+  `cs_region_flush`, `cs_region_recover`, `cs_region_file_exists`. Region ABI v2 requires
+  `cs_region_recover` for same-thread trap recovery; v1 `-Dcanvas.stream.library` overrides without
+  it are rejected with an ABI mismatch instead of silently disabling region storage.
 
 ## 2. Native MC 26.1.2 noise & density-slice tape evaluator
 

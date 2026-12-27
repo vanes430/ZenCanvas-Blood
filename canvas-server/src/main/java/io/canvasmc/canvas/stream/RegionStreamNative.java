@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Java never parses or writes region file contents directly.
  */
 public final class RegionStreamNative {
-    public static final int ABI_VERSION = 1;
+    public static final int ABI_VERSION = 2;
     public static final String LIBRARY_PROPERTY = "canvas.stream.library";
 
     public static final int OK = 0;

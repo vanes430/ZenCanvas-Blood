@@ -46,8 +46,8 @@ priv fn make_poison_linear() -> LinearRegion {
 /// another thread still times out instead of hanging indefinitely).
 priv fn run_with_linear<R: ?Discard>(
     handle: u64,
-    f: |mut LinearRegion| -> R,
-) -> Result<R, i32> needs { std.sys.Clock } {
+    f: |mut LinearRegion| -> (R, bool),
+) -> Result<(R, bool), i32> needs { std.sys.Clock } {
     let masked: u64 = handle & LINEAR_HANDLE_MASK
     let full: u64 = handle
     let use_full: bool = false
@@ -55,8 +55,8 @@ priv fn run_with_linear<R: ?Discard>(
     loop {
         let raw: u64 = if use_full { full } else { masked }
         if raw == 0u64 { return .Err(CS_ERR_INVALID_ARG) }
-        match std.hot.try_with_box_mut<LinearRegion, R>(raw, f) {
-            .Some(value) => return .Ok(value),
+        match std.hot.try_with_box_mut<LinearRegion, (R, bool)>(raw, f) {
+            .Some(out) => return .Ok(out),
             .None => {},
         }
         // None means invalid, busy, or TAKEN after a trap. Probe without consuming a live lease to
@@ -96,14 +96,29 @@ priv fn retire_linear(handle: u64) {
     }
 }
 
-priv fn recover_linear_raw(raw: u64, retire: bool) -> bool {
+priv fn recover_linear_raw(raw: u64, retire: bool) -> bool needs { std.sys.Clock } {
     // Only the thread that trapped can replace its TAKEN slot. Replacing it with the poison value
     // publishes IDLE, so any later close (including a shutdown worker on another thread) can claim
     // and retire it. A genuinely BUSY or IDLE slot refuses the put and is left untouched.
     match std.hot.try_box_put<LinearRegion>(raw, move make_poison_linear()) {
         .None => {
-            if retire { let _ = std.hot.try_box_drop<LinearRegion>(raw) }
-            true
+            if !retire { return true }
+            // Retiring must not merely report success after publishing poison: a waiter may claim
+            // the poison slot between the put and drop. Wait until the slot is actually gone (we
+            // retired it, or a waiter that claimed poison retired it after returning).
+            loop {
+                if std.hot.try_box_drop<LinearRegion>(raw) { return true }
+                match std.hot.try_box_lease<LinearRegion>(raw, LINEAR_REGION_KEY) {
+                    .Invalid => return true,
+                    .Claimed { value: pair } => {
+                        let (lease, state) = move pair
+                        std.hot.box_retire(move lease)
+                        let _ = state
+                        return true
+                    },
+                    .Busy => std.sys.Clock.sleep(std.time.nanos(200_000u64)),
+                }
+            }
         },
         .Some(returned) => { let _ = returned; false },
     }
@@ -114,11 +129,13 @@ priv fn recover_linear_raw(raw: u64, retire: bool) -> bool {
 @export("cs_region_recover")
 pub fn c_region_recover(handle: u64, retire: i32) -> i32 {
     if handle == 0u64 { return CS_ERR_INVALID_ARG }
-    let masked: u64 = handle & LINEAR_HANDLE_MASK
-    let do_retire: bool = retire != 0i32
-    if recover_linear_raw(masked, do_retire) { return CS_OK }
-    if handle != masked && recover_linear_raw(handle, do_retire) { return CS_OK }
-    CS_ERR_INVALID_ARG
+    provide { std.sys.Clock.Live } {
+        let masked: u64 = handle & LINEAR_HANDLE_MASK
+        let do_retire: bool = retire != 0i32
+        if recover_linear_raw(masked, do_retire) { return CS_OK }
+        if handle != masked && recover_linear_raw(handle, do_retire) { return CS_OK }
+        CS_ERR_INVALID_ARG
+    }
 }
 
 @export("cs_region_abi_version")
@@ -178,11 +195,12 @@ pub fn c_region_open_linear(
 pub fn c_region_close(handle: u64) -> i32 {
     if handle == 0u64 { return CS_ERR_INVALID_ARG }
     provide { std.Unsafe, std.os.Libc, RegionSys, std.sys.Clock.Live } {
-        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> i32 {
-            if r.poisoned { return CS_ERR_INTERNAL }
-            close_linear(mut r)
+        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> (i32, bool) {
+            if r.poisoned { return (CS_ERR_INTERNAL, true) }
+            (close_linear(mut r), false)
         }) {
-            .Ok(rc) => {
+            .Ok(result_pair) => {
+                let (rc, _poisoned) = result_pair
                 retire_linear(handle)
                 rc
             },
@@ -207,11 +225,15 @@ pub fn c_region_get(
         .None => return CS_ERR_INVALID_ARG,
     }
     provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> i32 {
-            if r.poisoned { return CS_ERR_INTERNAL }
-            read_chunk_linear_locked(mut r, x, z, out, out_cap.to_u64(), len_ptr, out_version, out_external)
+        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> (i32, bool) {
+            if r.poisoned { return (CS_ERR_INTERNAL, true) }
+            (read_chunk_linear_locked(mut r, x, z, out, out_cap.to_u64(), len_ptr, out_version, out_external), false)
         }) {
-            .Ok(rc) => rc,
+            .Ok(result_pair) => {
+                let (rc, poisoned) = result_pair
+                if poisoned { retire_linear(handle) }
+                rc
+            },
             .Err(code) => code,
         }
     }
@@ -232,11 +254,15 @@ pub fn c_region_put(
     }
     if len_u64 < 5u64 { return CS_ERR_INVALID_ARG }
     provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> i32 {
-            if r.poisoned { return CS_ERR_INTERNAL }
-            put_linear_locked(mut r, x, z, src, len_u64)
+        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> (i32, bool) {
+            if r.poisoned { return (CS_ERR_INTERNAL, true) }
+            (put_linear_locked(mut r, x, z, src, len_u64), false)
         }) {
-            .Ok(rc) => rc,
+            .Ok(result_pair) => {
+                let (rc, poisoned) = result_pair
+                if poisoned { retire_linear(handle) }
+                rc
+            },
             .Err(code) => code,
         }
     }
@@ -245,11 +271,15 @@ pub fn c_region_put(
 @export("cs_region_clear")
 pub fn c_region_clear(handle: u64, x: i32, z: i32) -> i32 {
     provide { std.Unsafe, std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> i32 {
-            if r.poisoned { return CS_ERR_INTERNAL }
-            clear_linear_locked(mut r, x, z)
+        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> (i32, bool) {
+            if r.poisoned { return (CS_ERR_INTERNAL, true) }
+            (clear_linear_locked(mut r, x, z), false)
         }) {
-            .Ok(rc) => rc,
+            .Ok(result_pair) => {
+                let (rc, poisoned) = result_pair
+                if poisoned { retire_linear(handle) }
+                rc
+            },
             .Err(code) => code,
         }
     }
@@ -258,11 +288,15 @@ pub fn c_region_clear(handle: u64, x: i32, z: i32) -> i32 {
 @export("cs_region_has")
 pub fn c_region_has(handle: u64, x: i32, z: i32) -> i32 {
     provide { std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> i32 {
-            if r.poisoned { return 0i32 }
-            if has_linear_locked(mut r, x, z) { 1i32 } else { 0i32 }
+        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> (i32, bool) {
+            if r.poisoned { return (0i32, true) }
+            (if has_linear_locked(mut r, x, z) { 1i32 } else { 0i32 }, false)
         }) {
-            .Ok(rc) => rc,
+            .Ok(result_pair) => {
+                let (rc, poisoned) = result_pair
+                if poisoned { retire_linear(handle) }
+                rc
+            },
             .Err(_) => 0i32,
         }
     }
@@ -271,11 +305,15 @@ pub fn c_region_has(handle: u64, x: i32, z: i32) -> i32 {
 @export("cs_region_exists")
 pub fn c_region_exists(handle: u64, x: i32, z: i32) -> i32 {
     provide { std.os.Libc, std.os.FdAtSys, RegionSys, std.sys.Clock.Live } {
-        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> i32 {
-            if r.poisoned { return 0i32 }
-            if has_linear_locked(mut r, x, z) { 1i32 } else { 0i32 }
+        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> (i32, bool) {
+            if r.poisoned { return (0i32, true) }
+            (if has_linear_locked(mut r, x, z) { 1i32 } else { 0i32 }, false)
         }) {
-            .Ok(rc) => rc,
+            .Ok(result_pair) => {
+                let (rc, poisoned) = result_pair
+                if poisoned { retire_linear(handle) }
+                rc
+            },
             .Err(_) => 0i32,
         }
     }
@@ -284,11 +322,15 @@ pub fn c_region_exists(handle: u64, x: i32, z: i32) -> i32 {
 @export("cs_region_flush")
 pub fn c_region_flush(handle: u64) -> i32 {
     provide { std.Unsafe, std.os.Libc, RegionSys, std.sys.Clock.Live } {
-        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> i32 {
-            if r.poisoned { return CS_ERR_INTERNAL }
-            linear_flush_locked(mut r)
+        match run_with_linear<i32>(handle, |mut r: LinearRegion| -> (i32, bool) {
+            if r.poisoned { return (CS_ERR_INTERNAL, true) }
+            (linear_flush_locked(mut r), false)
         }) {
-            .Ok(rc) => rc,
+            .Ok(result_pair) => {
+                let (rc, poisoned) = result_pair
+                if poisoned { retire_linear(handle) }
+                rc
+            },
             .Err(code) => code,
         }
     }

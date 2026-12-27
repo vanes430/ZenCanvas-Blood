@@ -1,7 +1,7 @@
 /// Shared ABI status codes shared by the Blood B_LINEAR region backend.
 namespace regionstream
 
-pub const CS_REGION_ABI_VERSION: u32 = 1u32
+pub const CS_REGION_ABI_VERSION: u32 = 2u32
 
 pub const CS_OK: i32 = 0i32
 pub const CS_ERR_INVALID_ARG: i32 = -1i32

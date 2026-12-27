@@ -38,7 +38,8 @@ enum cs_status {
 };
 
 /* ---- Native B_LINEAR region streaming ---- */
-#define CS_REGION_ABI_VERSION 1u
+/* v2 adds cs_region_recover(); v1 library overrides missing it are rejected as ABI mismatch. */
+#define CS_REGION_ABI_VERSION 2u
 
 CS_EXPORT uint32_t cs_region_abi_version(void);
 
