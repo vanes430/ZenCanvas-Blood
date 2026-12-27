@@ -99,6 +99,10 @@ public final class NoiseParitySmoke {
         if (expected == actual) {
             return;
         }
+        if (!Double.isFinite(expected) || !Double.isFinite(actual)) {
+            throw new AssertionError(what + ": expected " + expected + " (" + hex(expected)
+                + ") but got " + actual + " (" + hex(actual) + ") (non-finite mismatch)");
+        }
         double diff = Math.abs(expected - actual);
         double tol = 1e-3 * Math.max(1.0, Math.abs(expected));
         if (!(diff <= tol)) {
