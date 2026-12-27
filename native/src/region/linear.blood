@@ -633,6 +633,11 @@ priv fn has_linear_locked(mut r: LinearRegion, x: i32, z: i32) -> bool needs { s
     let idx32: u32 = region_index(x, z)
     let idx: u64 = idx32.to_u64()
     let bucket: u32 = idx32 >> 6u32
+    let bi: u64 = bucket.to_u64()
+    let sw: u8 = r.in_swap[idx]
+    if sw == 1u8 { return true }
+    if sw == 2u8 { return false }
+    if r.loaded[bi] == 0u8 && r.comp_lens[bi] == 0u32 { return false }
     let rc: i32 = linear_ensure_loaded(mut r, bucket)
     if rc != CS_OK { return false }
     r.slot_len[idx] != 0u32
