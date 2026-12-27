@@ -410,12 +410,12 @@ public class GlobalConfiguration extends Part {
         }
 
         public boolean makeFluidPostProcessScheduledTick = false;
-        public boolean optimizeAquifer = false;
+        public boolean optimizeAquifer = true;
         public boolean useEndBiomeCache = false;
         public int endBiomeCacheSize = 1024;
         public int chunkDataCacheSoftLimit = 8192;
         public int chunkDataCacheLimit = 32678;
-        public boolean optimizeBeardifier = false;
+        public boolean optimizeBeardifier = true;
 
         public StructureGen structureOptimizations = new StructureGen();
         public static class StructureGen extends Part {
@@ -435,8 +435,8 @@ public class GlobalConfiguration extends Part {
                 );
             }
 
-            public boolean deduplicateShuffledTemplatePoolElementList = false;
-            public boolean enable = false;
+            public boolean deduplicateShuffledTemplatePoolElementList = true;
+            public boolean enable = true;
         }
     }
 

@@ -90,6 +90,33 @@
              this.addPresetValues(); // Paper - Anti-Xray - Add preset values (inefficient, but this isn't used by the server)
              this.updateData(this.data); // Paper - optimise palette reads
          } finally {
+@@ -351,7 +_,25 @@
+         try {
+             BitStorage currentStorage = this.data.storage;
+             Palette<T> currentPalette = this.data.palette;
+-            HashMapPalette<T> newPalette = new HashMapPalette<>(currentStorage.getBits());
++            // Canvas start - fast paths in pack() to avoid allocating int[4096] + HashMapPalette + repack
++            final int currentBits = currentStorage.getBits();
++            if (currentBits == 0) {
++                return new PalettedContainerRO.PackedData<>(List.of(currentPalette.valueFor(0)), Optional.empty(), 0);
++            }
++            if (!(currentPalette instanceof GlobalPalette) && this.presetValues == null && currentStorage instanceof SimpleBitStorage) {
++                final int paletteSize = currentPalette.getSize();
++                final int diskBits = strategy.getConfigurationForPaletteSize(paletteSize).bitsInStorage();
++                if (diskBits == currentBits && diskBits != 0) {
++                    final List<T> entries = new java.util.ArrayList<>(paletteSize);
++                    for (int i = 0; i < paletteSize; i++) {
++                        entries.add(currentPalette.valueFor(i));
++                    }
++                    final long[] raw = currentStorage.getRaw().clone();
++                    return new PalettedContainerRO.PackedData<>(entries, Optional.of(Arrays.stream(raw)), diskBits);
++                }
++            }
++            // Canvas end - fast paths in pack()
++            HashMapPalette<T> newPalette = new HashMapPalette<>(currentBits);
+             int entryCount = strategy.entryCount();
+             int[] newContents = reencodeContents(currentStorage, currentPalette, newPalette);
+             Configuration storedConfiguration = strategy.getConfigurationForPaletteSize(newPalette.getSize());
 @@ -374,20 +_,21 @@
          int[] buffer = new int[storage.getSize()];
          storage.unpack(buffer);
