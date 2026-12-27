@@ -39,15 +39,6 @@ public final class NbtStreamNative {
     private static final MethodHandle DECODE;
     private static final MethodHandle ENCODE;
 
-    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
-
-    private static final class Scratch {
-        final MemorySegment slabLen = MemorySegment.ofArray(new long[1]);
-        final MemorySegment wireLen = MemorySegment.ofArray(new long[1]);
-        final MemorySegment rootType = MemorySegment.ofArray(new int[1]);
-        final MemorySegment tagCount = MemorySegment.ofArray(new int[1]);
-    }
-
     static {
         boolean ok = false;
         String status = "not loaded";
@@ -120,14 +111,17 @@ public final class NbtStreamNative {
         if (!AVAILABLE || wire == null || wire.length < 3) {
             return -1;
         }
-        Scratch s = SCRATCH.get();
-        try {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment wireSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, wire);
+            MemorySegment slabLen = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment rootType = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment tagCount = arena.allocate(ValueLayout.JAVA_INT);
             int rc = (int) DECODE.invokeExact(
-                MemorySegment.ofArray(wire), (long) wire.length, 0,
-                MemorySegment.NULL, 0L, s.slabLen, s.rootType, s.tagCount
+                wireSeg, (long) wire.length, 0,
+                MemorySegment.NULL, 0L, slabLen, rootType, tagCount
             );
             if (rc == ERR_TOO_LARGE || rc == OK) {
-                return s.tagCount.get(ValueLayout.JAVA_INT, 0L);
+                return tagCount.get(ValueLayout.JAVA_INT, 0L);
             }
             return -1;
         } catch (Throwable t) {
@@ -142,26 +136,28 @@ public final class NbtStreamNative {
         if (!AVAILABLE || wire == null || wire.length < 3) {
             return null;
         }
-        Scratch s = SCRATCH.get();
-        try {
-            MemorySegment wireSeg = MemorySegment.ofArray(wire);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment wireSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, wire);
+            MemorySegment slabLen = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment rootType = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment tagCount = arena.allocate(ValueLayout.JAVA_INT);
             int rc = (int) DECODE.invokeExact(
                 wireSeg, (long) wire.length, flags,
-                MemorySegment.NULL, 0L, s.slabLen, s.rootType, s.tagCount
+                MemorySegment.NULL, 0L, slabLen, rootType, tagCount
             );
             if (rc != ERR_TOO_LARGE && rc != OK) {
                 return null;
             }
-            long need = s.slabLen.get(ValueLayout.JAVA_LONG, 0L);
+            long need = slabLen.get(ValueLayout.JAVA_LONG, 0L);
             if (need <= 0L || need > Integer.MAX_VALUE) {
                 return null;
             }
-            byte[] slab = new byte[(int) need];
+            MemorySegment slabSeg = arena.allocate(need);
             rc = (int) DECODE.invokeExact(
                 wireSeg, (long) wire.length, flags,
-                MemorySegment.ofArray(slab), (long) slab.length, s.slabLen, s.rootType, s.tagCount
+                slabSeg, need, slabLen, rootType, tagCount
             );
-            return rc == OK ? slab : null;
+            return rc == OK ? slabSeg.toArray(ValueLayout.JAVA_BYTE) : null;
         } catch (Throwable t) {
             return null;
         }
@@ -174,26 +170,26 @@ public final class NbtStreamNative {
         if (!AVAILABLE || slab == null || slab.length < 32) {
             return null;
         }
-        Scratch s = SCRATCH.get();
-        try {
-            MemorySegment slabSeg = MemorySegment.ofArray(slab);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment slabSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, slab);
+            MemorySegment wireLen = arena.allocate(ValueLayout.JAVA_LONG);
             int rc = (int) ENCODE.invokeExact(
                 slabSeg, (long) slab.length,
-                MemorySegment.NULL, 0L, s.wireLen
+                MemorySegment.NULL, 0L, wireLen
             );
             if (rc != ERR_TOO_LARGE && rc != OK) {
                 return null;
             }
-            long need = s.wireLen.get(ValueLayout.JAVA_LONG, 0L);
+            long need = wireLen.get(ValueLayout.JAVA_LONG, 0L);
             if (need <= 0L || need > Integer.MAX_VALUE) {
                 return null;
             }
-            byte[] wire = new byte[(int) need];
+            MemorySegment wireSeg = arena.allocate(need);
             rc = (int) ENCODE.invokeExact(
                 slabSeg, (long) slab.length,
-                MemorySegment.ofArray(wire), (long) wire.length, s.wireLen
+                wireSeg, need, wireLen
             );
-            return rc == OK ? wire : null;
+            return rc == OK ? wireSeg.toArray(ValueLayout.JAVA_BYTE) : null;
         } catch (Throwable t) {
             return null;
         }

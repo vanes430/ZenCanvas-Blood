@@ -95,6 +95,23 @@ public final class NbtStreamSmoke {
             rc = (int) decode.invokeExact(wireSeg, (long) (wire.length - 1), 0, slab, need, slabLen, rootType, tagCount);
             if (rc != CS_ERR_CORRUPT) throw new AssertionError("truncated expected CORRUPT, got " + rc);
 
+            // Malformed modified UTF-8 string value (lone continuation byte 0x80) must be rejected
+            byte[] badUtf = new byte[]{10, 0, 0, 8, 0, 1, 'k', 0, 1, (byte) 0x80, 0};
+            MemorySegment badSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, badUtf);
+            rc = (int) decode.invokeExact(badSeg, (long) badUtf.length, 0, MemorySegment.NULL, 0L, slabLen, rootType, tagCount);
+            if (rc != CS_ERR_CORRUPT) throw new AssertionError("bad mutf8 value expected CORRUPT, got " + rc);
+
+            // Exercise the Java bridge public API (validate, decode, encode)
+            int bridgeTags = io.canvasmc.canvas.stream.NbtStreamNative.validate(wire);
+            if (bridgeTags != tags) throw new AssertionError("bridge validate tags=" + bridgeTags + " expected=" + tags);
+            byte[] bridgeSlab = io.canvasmc.canvas.stream.NbtStreamNative.decode(wire, 0);
+            if (bridgeSlab == null || bridgeSlab.length != need) throw new AssertionError("bridge decode failed");
+            byte[] bridgeWire = io.canvasmc.canvas.stream.NbtStreamNative.encode(bridgeSlab);
+            if (bridgeWire == null || !Arrays.equals(wire, bridgeWire)) throw new AssertionError("bridge encode mismatch");
+            if (io.canvasmc.canvas.stream.NbtStreamNative.validate(badUtf) != -1) {
+                throw new AssertionError("bridge validate accepted bad mutf8");
+            }
+
             System.out.println("NbtStreamSmoke OK (wire=" + wire.length + " bytes, slab=" + need + " bytes, tags=" + tags + ")");
         }
     }

@@ -151,6 +151,33 @@ priv fn decode_mutf8(
     CS_OK
 }
 
+/// Validates a Java modified-UTF-8 byte span without allocating.
+priv fn validate_mutf8(wire: u64, start: u64, byte_len: u64) -> i32 needs { std.Unsafe } {
+    let pos: u64 = start
+    let end: u64 = start + byte_len
+    while pos < end {
+        let b0: u8 = read_u8(wire, pos)
+        if (b0 & 0x80u8) == 0u8 {
+            if b0 == 0u8 { return CS_ERR_CORRUPT }
+            pos += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            if end - pos < 2u64 { return CS_ERR_CORRUPT }
+            let b1: u8 = read_u8(wire, pos + 1u64)
+            if (b1 & 0xC0u8) != 0x80u8 { return CS_ERR_CORRUPT }
+            pos += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            if end - pos < 3u64 { return CS_ERR_CORRUPT }
+            let b1: u8 = read_u8(wire, pos + 1u64)
+            let b2: u8 = read_u8(wire, pos + 2u64)
+            if ((b1 & 0xC0u8) != 0x80u8) || ((b2 & 0xC0u8) != 0x80u8) { return CS_ERR_CORRUPT }
+            pos += 3u64
+        } else {
+            return CS_ERR_CORRUPT
+        }
+    }
+    CS_OK
+}
+
 /// Validates wire-NBT root framing and counts total tags & arena bytes (dry run / fast validator).
 priv fn validate_payload(
     wire: u64,
@@ -185,6 +212,8 @@ priv fn validate_payload(
         let n: u64 = read_be_u16(wire, pos).to_u64()
         pos += 2u64
         if n > wire_len - pos { return CS_ERR_CORRUPT }
+        let vrc: i32 = validate_mutf8(wire, pos, n)
+        if vrc != CS_OK { return vrc }
         pos += n
     } else if tag == TAG_INT_ARRAY {
         if wire_len - pos < 4u64 { return CS_ERR_CORRUPT }
@@ -219,6 +248,8 @@ priv fn validate_payload(
             let klen: u64 = read_be_u16(wire, pos).to_u64()
             pos += 2u64
             if klen > wire_len - pos { return CS_ERR_CORRUPT }
+            let krc: i32 = validate_mutf8(wire, pos, klen)
+            if krc != CS_OK { return krc }
             pos += klen
             let rc: i32 = validate_payload(wire, wire_len, mut pos, child, depth + 1u32, mut tags)
             if rc != CS_OK { return rc }
@@ -247,6 +278,8 @@ pub fn nbt_decode(
     if root != TAG_COMPOUND { return CS_ERR_CORRUPT }
     let name_len: u64 = read_be_u16(wire, 1u64).to_u64()
     if name_len > wire_len - 3u64 { return CS_ERR_CORRUPT }
+    let nrc: i32 = validate_mutf8(wire, 3u64, name_len)
+    if nrc != CS_OK { return nrc }
     let pos: u64 = 3u64 + name_len
     let tags: u32 = 0u32
     let rc: i32 = validate_payload(wire, wire_len, mut pos, root, 0u32, mut tags)
